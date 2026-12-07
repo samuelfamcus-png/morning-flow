@@ -119,6 +119,13 @@ body{background:radial-gradient(1100px 560px at 50% -8%,#17222e 0%,var(--bg) 62%
 .fbody ul.prompts li{font-size:20px;color:#dfe5ee}
 .factions{position:sticky;bottom:calc(66px + env(safe-area-inset-bottom));padding-top:22px;background:linear-gradient(rgba(14,17,22,0),var(--bg) 24%)}
 .fbody .scripture{background:rgba(255,255,255,.035);border:0;border-left:3px solid var(--accent);border-radius:0 14px 14px 0;padding:14px 16px}
+.fnav{display:flex;gap:8px;align-items:stretch}
+.fnav .fmain{flex:2.3 1 0;width:auto;font-size:21px;padding:0 6px}
+.fside{flex:1 1 0;min-height:72px;border-radius:999px;border:1px solid var(--line);background:rgba(255,255,255,.05);color:var(--ink);font:inherit;font-size:15px;font-weight:600;cursor:pointer;padding:0 4px}
+.fside:disabled{opacity:.3;cursor:default}
+.micwrap{position:relative}
+.micbtn{display:block;margin:6px 0 0 auto;min-height:40px;border:1px solid var(--line);color:var(--ink);background:rgba(255,255,255,.04);font-size:15px}
+.micbtn.on{background:var(--bad);color:#fff;border-color:transparent}
 .fmain{display:block;width:100%;min-height:72px;border:0;border-radius:999px;font:inherit;font-size:22px;font-weight:650;background:var(--accent);color:var(--accent-ink);cursor:pointer;box-shadow:0 12px 44px rgba(110,231,183,.18)}
 .fsub{display:flex;flex-wrap:wrap;justify-content:center;gap:2px;margin-top:8px}
 .menu .sechead .st{font-size:17px;color:var(--ink);text-transform:none;letter-spacing:0;font-weight:650}
@@ -545,6 +552,20 @@ body{background:radial-gradient(1100px 560px at 50% -8%,#17222e 0%,var(--bg) 62%
     }
     pause(now) { const st = this.st; if (st.phase === 'step' && this.step.kind === 'timer' && !st.paused) { st.paused = true; st.pauseLeft = Math.max(0, st.endsAt - now); return [{ type: 'paused' }]; } return []; }
     resume(now) { const st = this.st; if (st.phase === 'step' && st.paused) { st.paused = false; st.endsAt = now + st.pauseLeft; return [{ type: 'resumed' }]; } return []; }
+    previous(now) {          // go back one step and open it again; the step you leave is not marked done
+      const st = this.st; if (st.status !== 'running' || (st.phase !== 'step' && st.phase !== 'countdown')) return [];
+      if (st.idx <= 0) return [{ type: 'info', text: 'This is the first step.' }];
+      const cur = this._rec(this.step.id); if (cur.status === 'active') cur.status = 'pending';
+      return this._begin(st.idx - 1, now);
+    }
+    forward(now) {           // mark this step done and open the next one straight away (no countdown)
+      const st = this.st; if (st.status !== 'running') return [];
+      if (st.phase === 'countdown') return this.goNow(now);
+      if (st.phase !== 'step') return [];
+      if (st.idx >= this.day.steps.length - 1) return [{ type: 'info', text: 'This is the last step.' }];
+      const ev = this.complete(now, 'done').filter(e => e.type !== 'countdown');
+      return this.st.phase === 'countdown' ? ev.concat(this.goNow(now)) : ev;
+    }
     skip(now) { return this.complete(now, 'skipped'); }
     partial(now) { return this.complete(now, 'partial'); }
     tick(now) {
@@ -580,6 +601,8 @@ body{background:radial-gradient(1100px 560px at 50% -8%,#17222e 0%,var(--bg) 62%
         case 'awake': return st.status === 'idle' ? this.start(now) : [];
         case 'next': return st.phase === 'countdown' ? this.goNow(now) : this.complete(now, 'done');
         case 'stay': return this.cancel(now);
+        case 'previous': return this.previous(now);
+        case 'forward': return this.forward(now);
         case 'more': return this.moreTime(now);
         case 'pause': return this.pause(now);
         case 'resume': return this.resume(now);
@@ -599,6 +622,7 @@ body{background:radial-gradient(1100px 560px at 50% -8%,#17222e 0%,var(--bg) 62%
     if (has(/ stop listening | dejar de escuchar | deja de escuchar /)) return 'stoplisten';
     if (has(/ im awake | i am awake | awake | estoy despierto | ya desperte | desperte | buenos dias /)) return 'awake';
     if (has(/ leaving | im leaving | i am leaving | me voy | ya salgo | salgo /)) return 'leaving';
+    if (has(/ previous | go back | back | anterior | atras /)) return 'previous';
     if (has(/ stay | cancel | wait | hold on | hold it | not yet | espera | cancelar | quedarme | me quedo | todavia no /)) return 'stay';
     if (has(/ more time | add time | extra time | few more minutes | mas tiempo | un momento mas | mas minutos /)) return 'more';
     if (has(/ pause | pausa | pausar /)) return 'pause';
@@ -778,6 +802,36 @@ function beep(freq, ms, vol) {
 }
 const Voice = {
   tts: null, dict: null, SR: null, synth: null, mode: 'none', listening: false, rec: null, wantNative: false, speaking: false, heard: '',
+  target: null, fieldRec: null,                      // voice typing into a text box (separate from the step commands)
+  fieldActive(id) { return !!(this.target && this.target.id === id && (this.fieldRec || this.listening)); },
+  stopField() {
+    this.target = null;
+    if (this.fieldRec) { try { this.fieldRec.stop(); } catch (e) {} this.fieldRec = null; }
+    if (this.dict && this.listening) { try { this.dict.stop(); } catch (e) {} }
+    refreshMics();
+  },
+  dictate(id) {                                      // called straight from a tap on a "Speak" button
+    unlockAudio();
+    if (this.fieldActive(id)) { this.stopField(); return; }
+    if (this.target) this.stopField();
+    if (this.listening || this.wantNative) this.toggle();   // stop listening for commands first
+    if (this.dict) {
+      this.target = { id }; refreshMics();
+      this.dict.start().catch(err => { this.target = null; refreshMics(); toast(err && err.code === 'not_granted' ? 'Microphone permission was declined. You can still type.' : 'Could not start listening. Try again, or type.'); });
+      return;
+    }
+    if (this.SR) {
+      try {
+        const r = new this.SR(); this.fieldRec = r; this.target = { id }; r.continuous = true; r.interimResults = false; r.lang = S.settings.listenLang || 'en-US';
+        r.onresult = ev => { for (let i = ev.resultIndex; i < ev.results.length; i++) if (ev.results[i].isFinal) appendField(id, ev.results[i][0].transcript); };
+        r.onerror = ev => { if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') toast('Microphone is blocked here. You can still type.'); };
+        r.onend = () => { if (this.fieldRec === r) { this.fieldRec = null; this.target = null; } refreshMics(); };
+        r.start(); refreshMics();
+      } catch (e) { this.fieldRec = null; this.target = null; refreshMics(); toast('Could not start the microphone. You can still type.'); }
+      return;
+    }
+    toast('Voice typing is not available on this device. You can still type.');
+  },
   init() {
     this.SR = window.SpeechRecognition || window.webkitSpeechRecognition || null;
     this.synth = window.speechSynthesis || null;
@@ -785,8 +839,8 @@ const Voice = {
       window.claude.use('tts').then(t => { this.tts = t || null; renderVoice(); }).catch(() => {});
       window.claude.use('dictation').then(d => {
         if (!d) return; this.dict = d;
-        d.onFinal(r => handleHeard(r.text));
-        d.onState(r => { this.listening = (r.state === 'listening'); renderVoice(); });
+        d.onFinal(r => { if (this.target) appendField(this.target.id, r.text); else handleHeard(r.text); });
+        d.onState(r => { this.listening = (r.state === 'listening'); renderVoice(); refreshMics(); });
         renderVoice();
       }).catch(() => {});
     }
@@ -795,6 +849,7 @@ const Voice = {
   async say(text) {
     if (!S.settings.voice || !text) return;
     text = String(text).slice(0, 1900);
+    if (this.target) this.stopField();             // never let the microphone hear the app speaking
     if (this.listening && this.dict) { try { await this.dict.stop(); } catch (e) {} this.listening = false; renderVoice(); }
     if (this.wantNative && this.rec) { try { this.rec.stop(); } catch (e) {} }
     this.speaking = true;
@@ -836,6 +891,7 @@ const Voice = {
     } catch (e) { this.wantNative = false; this.listening = false; renderVoice(); }
   },
   toggle() {                       // called straight from a click
+    if (this.target) { this.stopField(); return; }
     if (this.listening || this.wantNative) {
       this.wantNative = false; try { if (this.rec) this.rec.stop(); } catch (e) {}
       if (this.dict) { try { this.dict.stop(); } catch (e) {} }
@@ -847,6 +903,21 @@ const Voice = {
   },
 };
 function say(t) { Voice.say(t); }
+// voice typing helpers: a text box gets a "Speak" button; what you say is added at the end of the box
+function appendField(id, text) {
+  const ta = document.querySelector('[data-micid="' + id + '"]'); text = String(text || '').trim(); if (!ta || !text) return;
+  ta.value = ta.value + (ta.value && !/\s$/.test(ta.value) ? ' ' : '') + text;
+  ta.dispatchEvent(new Event('input'));            // the box's own handler saves it
+}
+function refreshMics() {
+  document.querySelectorAll('button[data-mic]').forEach(b => { const on = Voice.fieldActive(b.dataset.mic); b.classList.toggle('on', on); b.textContent = on ? 'Stop' : 'Speak'; });
+}
+function withMic(ta, id) {
+  ta.setAttribute('data-micid', id);
+  const b = h('button', { class: 'ghost micbtn', type: 'button', 'data-mic': id, text: 'Speak', 'aria-label': 'Speak instead of typing', onclick: () => Voice.dictate(id) });
+  if (Voice.fieldActive(id)) { b.classList.add('on'); b.textContent = 'Stop'; }
+  return h('div', { class: 'micwrap' }, ta, b);
+}
 
 function handleHeard(text) {
   const cmd = E.parseCommand(text);
@@ -961,7 +1032,7 @@ function captureEditor(step, iso) {
   const rec = recFor(iso), k = step.capture.key;
   const inp = h('textarea', { placeholder: 'Optional. Stays private.' }); inp.value = (rec.captures && rec.captures[k]) || '';
   inp.addEventListener('input', () => { rec.captures = rec.captures || {}; rec.captures[k] = inp.value; persistSoon(iso); });
-  return [h('label', { text: step.capture.label }), inp];
+  return [h('label', { text: step.capture.label }), withMic(inp, 'cap-' + iso + '-' + k)];
 }
 const statusOf = (rec, id) => (rec && rec.flow && rec.flow.steps && rec.flow.steps[id] && rec.flow.steps[id].status) || null;
 function counts(rec) { const c = { done: 0, partial: 0, skipped: 0 }; const st = rec && rec.flow && rec.flow.steps; if (st) for (const k in st) { const x = st[k].status; if (c[x] != null) c[x]++; } return c; }
@@ -1099,10 +1170,16 @@ function renderFlow() {
   }
   if (step.kind === 'timer') body.append(h('div', { class: 'timer' + (st.paused ? ' paused' : ''), id: 'timer', text: mmss(f.remainingMs(Date.now()) || 0) }));
   const isLeave = step.id === 'leave';
+  const first = st.idx === 0, last = st.idx >= S.day.steps.length - 1, timer = step.kind === 'timer';
+  const nav3 = h('div', { class: 'fnav' },
+    h('button', { class: 'fside', text: '‹ Previous', disabled: first, onclick: () => act('previous') }),
+    h('button', { class: 'fmain', text: isLeave ? "I'm leaving" : (timer ? 'Done early' : 'Done'), onclick: () => act(isLeave ? 'leaving' : 'next') }),
+    h('button', { class: 'fside', text: 'Next ›', disabled: last, onclick: () => act('forward') }));
   const sub = h('div', { class: 'fsub' });
-  if (step.kind === 'timer') { sub.append(h('button', { class: 'ghost', text: '+' + S.settings.moreTimeMin + ' min', onclick: () => act('more') }), h('button', { class: 'ghost', text: st.paused ? 'Resume' : 'Pause', onclick: () => act(st.paused ? 'resume' : 'pause') })); }
-  sub.append(h('button', { class: 'ghost', text: 'Partly done', onclick: () => handleEvents(S.flow.partial(Date.now()), Date.now()) }), h('button', { class: 'ghost', text: 'Skip', onclick: () => act('skip') }), h('button', { class: 'ghost', text: 'Read again', onclick: () => act('repeat') }));
-  app.append(h('div', { class: 'fstage' }, body, h('div', { class: 'factions' }, h('button', { class: 'fmain', text: isLeave ? "I'm leaving" : (step.kind === 'timer' ? 'Done early' : 'Done'), onclick: () => act(isLeave ? 'leaving' : 'next') }), sub)));
+  sub.append(h('button', { class: 'ghost', text: 'Partly done', onclick: () => handleEvents(S.flow.partial(Date.now()), Date.now()) }), h('button', { class: 'ghost', text: 'Skip', onclick: () => act('skip') }));
+  if (timer) sub.append(h('button', { class: 'ghost', text: '+' + S.settings.moreTimeMin + ' min', onclick: () => act('more') }), h('button', { class: 'ghost', text: st.paused ? 'Resume' : 'Pause', onclick: () => act(st.paused ? 'resume' : 'pause') }));
+  sub.append(h('button', { class: 'ghost', text: 'Read again', onclick: () => act('repeat') }));
+  app.append(h('div', { class: 'fstage' }, body, h('div', { class: 'factions' }, nav3, sub)));
   if (st.phase === 'countdown') { app.style.paddingBottom = '290px'; renderCountdown(); } else { app.style.paddingBottom = ''; $('#cdhost').textContent = ''; }
 }
 function renderCountdown() {
@@ -1218,7 +1295,7 @@ function renderCheckin() {
   const energy = h('div', { class: 'seg' }, [1, 2, 3, 4, 5].map(n => h('button', { class: 'btn' + (c.energy === n ? ' sel' : ''), text: String(n), onclick: ev => { c.energy = n; persistSoon(); [...ev.target.parentNode.children].forEach(b => b.classList.toggle('sel', b === ev.target)); } })));
   const win = h('textarea', { id: 'win', placeholder: 'One finished, useful thing today (optional)' }); win.value = c.win || ''; win.addEventListener('input', () => { c.win = win.value; persistSoon(); });
   const note = h('textarea', { id: 'cnote', placeholder: 'Anything to adjust tomorrow (optional). Do not write symptoms or health details here.' }); note.value = c.note || ''; note.addEventListener('input', () => { c.note = note.value; persistSoon(); });
-  app.append(h('div', { class: 'card' }, h('h3', { text: 'Evening check-in · two minutes' }), h('label', { text: 'Energy today (optional, 1 low, 5 high)' }), energy, h('label', { text: 'A useful result' }), win, h('label', { text: 'Adjust tomorrow' }), note, h('p', { class: 'note', text: 'Tonight: wind down ' + E.clock(E.minOf(S.day.sleep.winddown)) + ', lights out ' + E.clock(E.minOf(S.day.sleep.lights)) + '.' })));
+  app.append(h('div', { class: 'card' }, h('h3', { text: 'Evening check-in · two minutes' }), h('label', { text: 'Energy today (optional, 1 low, 5 high)' }), energy, h('label', { text: 'A useful result' }), withMic(win, 'ck-win'), h('label', { text: 'Adjust tomorrow' }), withMic(note, 'ck-note'), h('p', { class: 'note', text: 'Tonight: wind down ' + E.clock(E.minOf(S.day.sleep.winddown)) + ', lights out ' + E.clock(E.minOf(S.day.sleep.lights)) + '.' })));
   app.append(h('div', { class: 'row' }, h('button', { class: 'btn primary', text: 'Save and close', onclick: () => { persist(); goTop('home'); toast('Saved. Rest well.'); } })));
 }
 function weekExtra() {
@@ -1231,7 +1308,7 @@ function weekExtra() {
 function renderReview() {
   const app = page('review');
   const rv = S.rec.review = S.rec.review || {};
-  const mk = (key, label, ph) => { const t = h('textarea', { placeholder: ph || '' }); t.value = rv[key] || ''; t.addEventListener('input', () => { rv[key] = t.value; persistSoon(); }); return [h('label', { text: label }), t]; };
+  const mk = (key, label, ph) => { const t = h('textarea', { placeholder: ph || '' }); t.value = rv[key] || ''; t.addEventListener('input', () => { rv[key] = t.value; persistSoon(); }); return [h('label', { text: label }), withMic(t, 'rv-' + key)]; };
   const plain = E.weeklySummary(S.hist, S.iso, false, weekExtra()), withNotes = E.weeklySummary(S.hist, S.iso, true, weekExtra());
   const out = h('pre', { class: 'out hide', id: 'sumout' });
   const copy = (text) => { out.textContent = text; out.classList.remove('hide'); try { navigator.clipboard.writeText(text).then(() => toast('Copied.'), () => toast('Select the text below and copy it.')); } catch (e) { toast('Select the text below and copy it.'); } };
