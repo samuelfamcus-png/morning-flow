@@ -123,6 +123,7 @@ body{background:radial-gradient(1100px 560px at 50% -8%,#17222e 0%,var(--bg) 62%
 .fnav .fmain{flex:2.3 1 0;width:auto;font-size:21px;padding:0 6px}
 .fside{flex:1 1 0;min-height:72px;border-radius:999px;border:1px solid var(--line);background:rgba(255,255,255,.05);color:var(--ink);font:inherit;font-size:15px;font-weight:600;cursor:pointer;padding:0 4px}
 .fside:disabled{opacity:.3;cursor:default}
+.fside{white-space:nowrap}
 .micwrap{position:relative}
 .micbtn{display:block;margin:6px 0 0 auto;min-height:40px;border:1px solid var(--line);color:var(--ink);background:rgba(255,255,255,.04);font-size:15px}
 .micbtn.on{background:var(--bad);color:#fff;border-color:transparent}
@@ -138,6 +139,13 @@ body{background:radial-gradient(1100px 560px at 50% -8%,#17222e 0%,var(--bg) 62%
 .menuttl{font-size:32px;font-weight:300;margin:8px 0 14px}
 .vbar{background:rgba(11,14,19,.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
 .vbar .btn{min-height:40px;font-size:15px;padding:0 14px;border-radius:12px}
+.modes{display:flex;gap:6px;justify-content:center;margin:2px 0 0;flex-wrap:wrap}
+.mode{flex:none;min-height:40px;padding:0 16px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--mute);font:inherit;font-size:15px;cursor:pointer}
+.mode.on{background:rgba(110,231,183,.12);color:var(--accent);border-color:#1f6b52}
+.routeopt{width:100%;text-align:left;display:block;padding:12px 14px;margin:8px 0;border-radius:16px;border:1px solid var(--line);background:rgba(255,255,255,.03);color:var(--ink);font:inherit;font-size:17px;cursor:pointer}
+.routeopt.sel{border-color:var(--accent);background:rgba(110,231,183,.08)}.routeopt.off{opacity:.6}.routeopt .m{color:var(--mute);font-size:14px;margin-top:3px}
+.rstep{font-size:24px;line-height:1.45;margin:8px 0 14px}
+ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
 </style>
 </head>
 <body>
@@ -176,6 +184,8 @@ body{background:radial-gradient(1100px 560px at 50% -8%,#17222e 0%,var(--bg) 62%
     workStart: '08:30',
     walkMin: 30,          // ASSUMED: real walking time not yet measured
     walkConfirmed: false,
+    workEnd: '19:00',      // ASSUMED: usual end of work, used only for the after-work plan
+    travelHomeMin: null,   // null = use the walk time
     restricted: true,     // gentle-movement mode until the user turns it off; never auto-cleared
     voice: true,
     readAloud: true,
@@ -669,7 +679,135 @@ body{background:radial-gradient(1100px 560px at 50% -8%,#17222e 0%,var(--bg) 62%
     return { stage: stage + 1, lights: n.lights, wake: n.wake, reason: '7 nights in a row with lights out on time. Advance only if you also feel rested; otherwise hold.' };
   }
 
-  const api = { LADDER, HABITS, LEVEL_NAMES, habitDays, habitSummary, levelProposals, pickMove, firstUse, setBible, scripture, DEFAULTS, SLEEP_STAGES, VERSION_NAMES, DAYNAME, isoOf, parseIso, minOf, clock, clockMs, atMin, addDays, sunTimes, isSabbath, bibleRef, bibleVersion, bibleLink, buildDay, Flow, parseCommand, weeklySummary, sleepProposal, weekMonday, trialDay };
+  // ---------- evening: modes, after-work plan, bedtime routine, recipes, close-the-day summary (pure functions) ----------
+  const FRAC = { 0.25: '¼', 0.5: '½', 0.75: '¾' };
+  const FRAC_SAY0 = { 0.25: 'a quarter of a', 0.5: 'half a', 0.75: 'three quarters of a' };
+  const FRAC_SAY1 = { 0.25: 'a quarter', 0.5: 'a half', 0.75: 'three quarters' };
+  function qParts(q) { let r = Math.round(q * 4) / 4; if (r <= 0) r = 0.25; const w = Math.floor(r + 1e-9), f = Math.round((r - w) * 4) / 4; return { w, f, r }; }
+  function fmtQ(q) { const p = qParts(q); return p.w > 0 ? (p.f ? String(p.w) + FRAC[p.f] : String(p.w)) : FRAC[p.f]; }
+  function sayQ(q, unitSing) { const p = qParts(q); if (p.w === 0) return FRAC_SAY0[p.f] + (unitSing ? ' ' + unitSing : ''); return String(p.w) + (p.f ? ' and ' + FRAC_SAY1[p.f] : ''); }
+  const pick = (pair, n) => Array.isArray(pair) ? (n === 1 ? pair[0] : pair[1]) : pair;
+  // one ingredient scaled to a number of servings: { text: for the screen, speak: for reading aloud }
+  function scaleIngredient(ing, servings) {
+    servings = Math.max(1, Math.min(8, Number(servings) || 1));
+    if (ing.q == null) { const t = ing.item + (ing.note ? ' (' + ing.note + ')' : ''); return { text: t, speak: ing.item + (ing.note ? ', ' + ing.note : '') }; }
+    const q = ing.q * servings, qm = ing.qMax != null ? ing.qMax * servings : null, top = qm != null ? qm : q;
+    const n = Math.round(top * 4) / 4, plural = n <= 1 ? 1 : 2, unit = ing.unit ? pick(ing.unit, plural) : '', unitS = ing.unit ? pick(ing.unit, 1) : '', item = pick(ing.item, plural);
+    const text = fmtQ(q) + (qm != null ? ' to ' + fmtQ(qm) : '') + (unit ? ' ' + unit : '') + ' ' + item;
+    let sp = sayQ(q, qm == null ? unitS : '') + (qm != null ? ' to ' + sayQ(qm, '') : '');
+    if (unit) { if (qm != null || qParts(q).w > 0) sp += ' ' + unit; else if (!unitS) sp += ''; }
+    sp += (unit ? ' of ' : ' ') + item;
+    return { text, speak: sp.replace(/\s+/g, ' ').trim() };
+  }
+  const RECIPES = [
+    { id: 'oats', short: 'Oats', title: 'Banana and cinnamon oats', time: 'about 8 to 10 minutes', equipment: ['small pot', 'spoon', 'bowl'],
+      allergens: ['Oats: not every brand is gluten-free, so check the package.', 'Milk, if you use it.'],
+      ingredients: [{ q: 0.5, unit: ['cup', 'cups'], item: 'rolled oats' }, { q: 1, unit: ['cup', 'cups'], item: 'water or a suitable milk' }, { q: 1, item: ['small banana', 'small bananas'] }, { item: 'cinnamon', note: 'to taste' }, { item: 'plain yogurt', note: 'optional, if it suits you' }],
+      steps: [{ text: 'Measure the oats and the liquid.' }, { text: 'Warm them in the pot and simmer gently, stirring, following the directions on your oats package until they are cooked.', timer: { min: 5, label: 'about 5 minutes; your package may differ' } }, { text: 'Slice the banana.' }, { text: 'Pour the oats into a bowl and add the banana and the cinnamon.' }, { text: 'Add the yogurt if you like it and it suits you. Sit down and eat.' }],
+      notes: ['Any suitable milk works in place of water. Use what suits you.'] },
+    { id: 'eggs', short: 'Eggs and toast', title: 'Vegetable eggs, toast and avocado', time: 'about 12 to 15 minutes', equipment: ['pan', 'bowl', 'fork', 'knife', 'board'],
+      allergens: ['Eggs.', 'Bread: usually wheat and gluten, so check the package.'],
+      ingredients: [{ q: 2, item: ['egg', 'eggs'] }, { q: 1, item: ['small tomato', 'small tomatoes'] }, { q: 1, unit: ['handful', 'handfuls'], item: 'spinach or another suitable vegetable' }, { q: 1, unit: ['teaspoon', 'teaspoons'], item: 'oil' }, { q: 1, qMax: 2, unit: ['slice', 'slices'], item: 'bread' }, { item: 'avocado', note: 'a small portion' }],
+      steps: [{ text: 'Wash the produce and prepare the vegetables.' }, { text: 'Beat the eggs in the bowl with a fork.' }, { text: 'Warm the oil in the pan and cook the vegetables until they are soft.', timer: { min: 3, label: 'about 3 minutes' } }, { text: 'Add the eggs and stir until they are firm all the way through. Look at them; do not rely on a timer to know they are done.' }, { text: 'Toast the bread, slice the avocado and serve. Sit down and eat.' }],
+      notes: ['If eggs are not right for you, choose another recipe. A swap is not nutritionally the same.'] },
+    { id: 'yogurt', short: 'Yogurt bowl', title: 'Yogurt, fruit and oats bowl', time: 'about 5 minutes', equipment: ['bowl', 'spoon', 'knife'],
+      allergens: ['Dairy, unless you use an alternative.', 'Nuts, only if you add them.', 'Oats: not every brand is gluten-free.'],
+      ingredients: [{ q: 0.75, unit: ['cup', 'cups'], item: 'plain yogurt or a suitable alternative' }, { q: 0.5, unit: ['cup', 'cups'], item: 'prepared fruit' }, { q: 0.25, unit: ['cup', 'cups'], item: 'rolled oats, prepared the way you prefer' }, { item: 'nuts', note: 'optional, only if they suit you' }],
+      steps: [{ text: 'Wash and cut the fruit.' }, { text: 'Put the yogurt in a bowl.' }, { text: 'Add the fruit and the oats. Prepare the oats following the product directions if they need it.' }, { text: 'Add nuts if you like them and they suit you, then serve.' }],
+      notes: ['Keep the yogurt and cut fruit refrigerated until you use them, following the package guidance.'] },
+  ];
+  const RECIPE_FOOTER = 'Example meals, not a nutrition plan. Cost: unknown until real prices are entered.';
+  function recipeById(id) { return RECIPES.find(r => r.id === id) || RECIPES[0]; }
+  function recipeOfDay(iso) { const n = Math.round(parseIso(iso).getTime() / 86400000); return RECIPES[((n % RECIPES.length) + RECIPES.length) % RECIPES.length]; }
+  function recipeScaled(r, servings) { return { ingredients: r.ingredients.map(i => scaleIngredient(i, servings)), servings: Math.max(1, Math.min(8, Number(servings) || 1)) }; }
+  function recipeSpeech(r, servings, stepIdx) {          // plain sentences, in the order they are shown
+    const sc = recipeScaled(r, servings);
+    if (stepIdx != null) { const st = r.steps[stepIdx]; return st ? 'Step ' + (stepIdx + 1) + ' of ' + r.steps.length + '. ' + st.text : ''; }
+    return r.title + '. For ' + sc.servings + (sc.servings === 1 ? ' serving' : ' servings') + '. It takes ' + r.time + '. You need: ' + sc.ingredients.map(i => i.speak).join('; ') + '. Equipment: ' + r.equipment.join(', ') + '. ' + r.steps.map((s, i) => 'Step ' + (i + 1) + '. ' + s.text).join(' ') + ' ' + r.allergens.join(' ');
+  }
+
+  // which view the app suggests; the user can always pick another
+  function suggestMode(nowMin, day, s) {
+    const wind = minOf(day.sleep.winddown);
+    if (nowMin >= wind || nowMin < 240) return 'bed';
+    if (nowMin < 720) return 'morning';
+    return 'after';
+  }
+  const ROUTES = [
+    { id: 'recovery', title: 'Recovery', min: 0, blurb: 'Rest, a gentle walk or quiet. Nothing to fit.' },
+    { id: 'visit', title: 'A prearranged visit', min: 60, extraTravel: 30, blurb: 'Only with a confirmed prospect and time.' },
+    { id: 'workout', title: 'Workout', min: 60, blurb: 'Your workout plan.' },
+    { id: 'create', title: 'Chosen social or creative time', min: 45, blurb: 'A friend, guitar, writing: one thing you choose.' },
+  ];
+  const hm = m => { m = ((Math.round(m) % 1440) + 1440) % 1440; return pad(Math.floor(m / 60)) + ':' + pad(m % 60); };
+  function sabbathSteps() {
+    return [
+      { id: 'worship', title: 'Worship', group: 'Sabbath', min: 20, lines: ['Light, music, a psalm or a prayer. Begin the rest together.'] },
+      { id: 'fellowship', title: 'Family and fellowship', group: 'Sabbath', min: 60, lines: ['Eat together, talk, listen. This is for enjoyment, not for business.'] },
+      { id: 'rest', title: 'Rest', group: 'Sabbath', min: 0, lines: ['No routine business tasks and no productivity pressure.'] },
+    ];
+  }
+  // Tonight after work: a timeline from the end of work to wind-down, and which single route still fits.
+  // opt: { workEnd 'HH:MM', travelMin, route }. It never cuts sleep; if it does not fit it says so.
+  function afterWorkPlan(iso, sIn, opt) {
+    const s = Object.assign({}, DEFAULTS, sIn || {}); opt = opt || {};
+    const wd = parseIso(iso).getDay(), sun = sunTimes(iso), stage = SLEEP_STAGES[s.sleepStage] || SLEEP_STAGES[0];
+    const wind = minOf(hhmmSub(stage.lights, 45)), lights = minOf(stage.lights);
+    const out = { iso, wd, windDown: wind, lights, sunset: sun.sunset, steps: [], routes: [], tentative: [], conflict: null, type: 'normal', route: null };
+    if (wd === 6) { out.type = 'sabbath'; out.steps = sabbathSteps(); return out; }
+    const endMin = minOf(opt.workEnd || s.workEnd || '19:00'), travel = Number(opt.travelMin != null ? opt.travelMin : (s.travelHomeMin != null ? s.travelHomeMin : s.walkMin)) || 0;
+    if (!s.walkConfirmed && opt.travelMin == null && s.travelHomeMin == null) out.tentative.push('Travel time is an assumption (' + travel + ' min). Set the real one to make this plan firm.');
+    if (wd === 5 && endMin + 10 >= sun.sunset) { out.type = 'sabbath-begins'; out.steps = sabbathSteps(); out.tentative.push('Sabbath begins at sunset (about ' + clock(sun.sunset) + '). Close work and come to rest.'); return out; }
+    let t = endMin;
+    const add = (id, title, group, min, lines, extra) => { const st = Object.assign({ id, title, group, min, start: t, end: t + min, lines: lines || [] }, extra || {}); out.steps.push(st); t += min; return st; };
+    add('closing', 'Close work', 'Transition', 10, ['Write one line for anything you truly must carry over to tomorrow. Then close the laptop or the shop.'], { capture: { key: 'carry', label: 'One line for tomorrow (optional)' } });
+    add('travel', 'Travel home', 'Transition', travel, ['Change of place is the point. Walk safely.']);
+    add('dinner', 'Dinner and water', 'Food', 30, ['Eat sitting down. Something simple is enough.']);
+    const readyBy = t + 15, free = wind - readyBy;     // 15 min kept to prepare for tomorrow
+    out.free = free; out.readyBy = readyBy;
+    if (free < 0) out.conflict = 'At this sleep stage, wind-down starts at ' + clock(wind) + ', before you would be ready (about ' + clock(readyBy) + '). Nothing extra is added and sleep is not cut. Moving the wake time later would be your own deliberate choice.';
+    out.routes = ROUTES.map(r => {
+      const need = r.min + (r.extraTravel || 0); let ok = true, why = '';
+      if (r.id === 'workout') { ok = false; why = 'Workout plan not set up yet. Add one when you have it.'; }
+      else if (r.id === 'visit') { if (wd === 2 || wd === 3) { why = 'Tentative: needs a confirmed prospect and your real finish time.'; } else if (wd === 5) { ok = false; why = 'Friday visits use the 4 to 6 pm window, not after work.'; } else { ok = false; why = 'No visits are planned on this day.'; } }
+      const fits = ok && need <= Math.max(0, free);
+      let msg = why;
+      if (r.min === 0) { ok = true; msg = 'Always fits.'; }
+      else if (ok && !fits) { const shorter = Math.max(0, free) >= 20 ? Math.floor(Math.max(0, free) / 5) * 5 : 0; msg = 'Does not fit tonight: needs ' + need + ' min, about ' + Math.max(0, free) + ' available.' + (shorter ? ' A shorter ' + shorter + '-minute version would fit.' : ' Try another day.'); }
+      else if (ok && fits && !why) msg = 'Fits: about ' + (free - need) + ' min to spare.';
+      else if (ok && fits && why) msg = why + ' It would fit: about ' + (free - need) + ' min to spare.';
+      return { id: r.id, title: r.title, blurb: r.blurb, min: r.min, need, available: ok, fits: r.min === 0 ? true : fits, message: msg };
+    });
+    const chosen = out.routes.find(r => r.id === opt.route && r.available && r.fits) || out.routes[0]; out.route = chosen.id;
+    if (chosen.min > 0) add('route', chosen.title, 'Tonight', chosen.min + (ROUTES.find(r => r.id === chosen.id).extraTravel || 0), [chosen.blurb]);
+    else add('route', 'Recovery', 'Tonight', Math.max(0, free), ['Rest, a gentle walk or quiet. Nothing is required.']);
+    out.steps.push({ id: 'prepare', title: 'Prepare for tomorrow', group: 'Wind-down', min: 15, start: wind - 15, end: wind, lines: ['Clothes and materials ready for the morning. Charge what needs charging.'] });
+    out.steps.push({ id: 'winddown', title: 'Wind down', group: 'Wind-down', min: lights - wind, start: wind, end: lights, lines: ['Lights out at ' + clock(lights) + '. Screens off 30 minutes before.'] });
+    return out;
+  }
+  function bedtimeSteps(sIn, day) {
+    const s = Object.assign({}, DEFAULTS, sIn || {}), stage = SLEEP_STAGES[s.sleepStage] || SLEEP_STAGES[0], lights = minOf(stage.lights), cutoff = lights - 30;
+    return [
+      { id: 'carry', title: 'Put tomorrow on the list', group: 'Before bed', min: 3, lines: ['Anything you are holding in your head for tomorrow goes on the list now, so you do not have to carry it to bed.'], capture: { key: 'bedcarry', label: 'For tomorrow (optional)' } },
+      { id: 'prep', title: 'Prepare tomorrow', group: 'Before bed', min: 5, lines: ['Clothes, bag and materials you need tomorrow, ready by the door.'] },
+      { id: 'close', title: 'Close the day', group: 'Before bed', min: 1, close: true, lines: ['One minute, before screens go off at ' + clock(cutoff) + '. You can skip it.'] },
+      { id: 'hygiene', title: 'Hygiene', group: 'Screen-free', min: 10, lines: ['Wash, brush, whatever closes your day. Phone away from your hands.'] },
+      { id: 'pray', title: 'Quiet and prayer', group: 'Screen-free', min: 3, lines: ['A few quiet minutes. Give thanks for one thing if you like.'] },
+      { id: 'device', title: 'Put the device away', group: 'Screen-free', min: 1, lines: ['Lights out at ' + clock(lights) + '. See you in the morning.'] },
+    ];
+  }
+  // Only what was recorded, or what you confirmed. It never invents a visit, a meal, a feeling or a success.
+  function closeSummary(rec) {
+    rec = rec || {}; const facts = [];
+    const cnt = steps => { const c = { done: 0, partial: 0, skipped: 0 }; for (const k in (steps || {})) { const x = steps[k] && steps[k].status || steps[k]; if (c[x] != null) c[x]++; } return c; };
+    const m = cnt(rec.flow && rec.flow.steps); if (m.done + m.partial) facts.push('This morning you marked ' + m.done + ' step' + (m.done === 1 ? '' : 's') + ' done' + (m.partial ? ' and ' + m.partial + ' partly done' : '') + '.');
+    const a = rec.evening && rec.evening.after, ac = cnt(a && a.steps); if (ac.done) facts.push('After work you marked ' + ac.done + ' step' + (ac.done === 1 ? '' : 's') + ' done.');
+    if (rec.checkin && rec.checkin.win) facts.push('You wrote down a useful result: “' + rec.checkin.win + '”');
+    const text = facts.length ? facts.join(' ') + ' I do not know how the rest of the day went.' : 'We have not recorded much today. You can tell me one thing that mattered, or simply close the day.';
+    return { facts, text, empty: !facts.length };
+  }
+
+  const api = { RECIPES, RECIPE_FOOTER, ROUTES, recipeById, recipeOfDay, recipeScaled, recipeSpeech, scaleIngredient, suggestMode, afterWorkPlan, bedtimeSteps, closeSummary, LADDER, HABITS, LEVEL_NAMES, habitDays, habitSummary, levelProposals, pickMove, firstUse, setBible, scripture, DEFAULTS, SLEEP_STAGES, VERSION_NAMES, DAYNAME, isoOf, parseIso, minOf, clock, clockMs, atMin, addDays, sunTimes, isSabbath, bibleRef, bibleVersion, bibleLink, buildDay, Flow, parseCommand, weeklySummary, sleepProposal, weekMonday, trialDay };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.LifeEngine = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 
@@ -987,7 +1125,7 @@ function menuBtn() {
   return h('button', { class: 'iconbtn', id: 'menubtn', 'aria-label': 'Menu', onclick: () => nav('menu') }, h('span', { class: 'bars' }), hasSuggestions() ? h('span', { class: 'badge2' }) : null);
 }
 function clearScreen() { const app = $('#app'); app.textContent = ''; app.style.paddingBottom = ''; $('#cdhost').textContent = ''; return app; }
-const TITLES = { habits: 'Habits', pulse: 'Pulse', history: 'History', review: 'Weekly review', settings: 'Settings' };
+const TITLES = { evening: 'After work', close: 'Close the day', recipe: 'Breakfast', habits: 'Habits', pulse: 'Pulse', history: 'History', review: 'Weekly review', settings: 'Settings' };
 // inner screens: Back on the left, the menu button on the right
 function page(active, withBack) {
   const app = clearScreen();
@@ -1032,7 +1170,7 @@ function captureEditor(step, iso) {
   const rec = recFor(iso), k = step.capture.key;
   const inp = h('textarea', { placeholder: 'Optional. Stays private.' }); inp.value = (rec.captures && rec.captures[k]) || '';
   inp.addEventListener('input', () => { rec.captures = rec.captures || {}; rec.captures[k] = inp.value; persistSoon(iso); });
-  return [h('label', { text: step.capture.label }), withMic(inp, 'cap-' + iso + '-' + k)];
+  return h('div', null, h('label', { text: step.capture.label }), withMic(inp, 'cap-' + iso + '-' + k));
 }
 const statusOf = (rec, id) => (rec && rec.flow && rec.flow.steps && rec.flow.steps[id] && rec.flow.steps[id].status) || null;
 function counts(rec) { const c = { done: 0, partial: 0, skipped: 0 }; const st = rec && rec.flow && rec.flow.steps; if (st) for (const k in st) { const x = st[k].status; if (c[x] != null) c[x]++; } return c; }
@@ -1087,8 +1225,9 @@ function finishedHero(hero) {
 }
 function renderHome() {
   const d = S.day, st = S.flow.st, app = clearScreen(), hour = new Date().getHours();
-  app.append(h('div', { class: 'topbar' }, h('div', { class: 'brand', text: 'MORNING FLOW' }), menuBtn()));
+  app.append(h('div', { class: 'topbar' }, h('div', { class: 'brand', text: 'LIFE OS' }), menuBtn()), modeTabs());
   const hero = h('div', { class: 'hero' }); app.append(hero);
+  if (curMode() !== 'morning') return eveningHero(hero, curMode());
   if (E.isSabbath(Date.now()) || d.type === 'sabbath') {
     hero.append(h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: 'Sabbath rest' }), h('p', { class: 'sub', text: 'Worship, family and rest come first. Friday sunset to Saturday sunset.' }));
   } else if (st.status === 'idle') {
@@ -1130,12 +1269,15 @@ function renderMenu() {
     }
     if (d.moveInfo) out.push(section('m_move', "Today's one move", d.moveInfo.title, () => [h('p', { text: d.moveInfo.title }), h('p', { class: 'note', text: d.moveInfo.why }), (d.moveInfo.facts || []).length ? h('ul', { class: 'plain' }, d.moveInfo.facts.map(x => h('li', { text: x }))) : null,
       statusStale() ? h('p', { class: 'note', text: 'The live data is ' + (S.status ? ago(S.status.generatedAt) + ' old' : 'not connected yet') + ', so this suggestion may lag behind real life.' }) : null, h('button', { class: 'btn small', text: 'Open Pulse', onclick: () => nav('pulse') })], false));
+    out.push(mrow('Breakfast recipe', E.recipeOfDay(S.iso).title, () => nav('recipe')));
     out.push(section('m_tonight', 'Tonight', 'Wind down ' + E.clock(E.minOf(stage.winddown)) + ' · lights out ' + E.clock(E.minOf(stage.lights)), () => [h('p', { text: 'Wind down ' + E.clock(E.minOf(stage.winddown)) + '. Lights out ' + E.clock(E.minOf(stage.lights)) + ' for a ' + E.clock(E.minOf(stage.wake)) + ' wake (' + stage.name + ').' }), h('p', { class: 'note', text: 'Sunset today is about ' + E.clock(d.sunset) + ' (calculated for Santo Domingo; compare it with your usual sunset table).' })], false));
     const extra = d.notes.concat((d.wd === 3 || d.wd === 0) ? ['Optional this week: one intentional conversation or shared moment: lunch with a friend, listening to someone, rehearsing, a visit. No score, nothing recorded.'] : []);
+    const lastClose = (S.hist[E.addDays(S.iso, -1)] || {}).close; if (lastClose && lastClose.adjust) extra.push('From last night: ' + lastClose.adjust);
     if (extra.length) out.push(section('m_notes', 'Notes for today', null, () => extra.map(n => h('p', { style: 'margin:6px 0', text: n })), false));
     if (!S.settings.walkConfirmed && d.type === 'weekday') out.push(section('m_walk', 'Confirm one number', 'Walk time is an assumption', () => [h('p', { text: 'Walk time is set to ' + S.settings.walkMin + ' minutes as an assumption. Measure the real walk from home to work and set it in Settings, so "leave by" is right.' }), h('button', { class: 'btn small', text: 'Open Settings', onclick: () => nav('settings') })], false));
     return out;
   }, false));
+  wrap.append(section('m_eve', 'Evening', 'After work, bedtime, close the day', () => [mrow('After work', 'Plan tonight', () => nav('eveplan')), mrow('Bedtime routine', 'Short, screen-free ending', () => nav('routine', { kind: 'bed' })), mrow('Close the day', 'One minute, optional', () => nav('close'))], false));
   wrap.append(section('m_week', 'This week', 'Tap a day to look back at it', () => weekStrip(), false));
   wrap.append(section('m_prog', 'Habits & progress', 'Levels, history, check-in, review', () => [
     mrow('My habits', 'Sizes, streaks, last 14 days', () => nav('habits')),
@@ -1168,6 +1310,7 @@ function renderFlow() {
     body.append(h('label', { text: 'Quick one: lights out on time last night?' }), h('div', { class: 'seg' },
       ['yes', 'no', 'unsure'].map(v => h('button', { class: 'btn small', text: v === 'yes' ? 'Yes' : v === 'no' ? 'No' : 'Not sure', onclick: () => { S.rec.morning = { lights: v }; persist(); render(); } }))));
   }
+  if (step.id === 'breakfast') body.append(h('button', { class: 'btn primary', style: 'margin-top:12px', text: 'Open the recipe', onclick: () => nav('recipe') }));
   if (step.kind === 'timer') body.append(h('div', { class: 'timer' + (st.paused ? ' paused' : ''), id: 'timer', text: mmss(f.remainingMs(Date.now()) || 0) }));
   const isLeave = step.id === 'leave';
   const first = st.idx === 0, last = st.idx >= S.day.steps.length - 1, timer = step.kind === 'timer';
@@ -1191,6 +1334,113 @@ function renderDone() {
   const app = clearScreen();
   app.append(h('div', { class: 'topbar' }, h('div', { class: 'brand', text: 'MORNING FLOW' }), menuBtn()));
   const hero = h('div', { class: 'hero' }); app.append(hero); finishedHero(hero);
+}
+
+// ---------- EVENING: modes, after-work plan, routines, close the day, breakfast recipe ----------
+const evOf = () => (S.rec.evening = S.rec.evening || {});
+function nowMin() { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); }
+function modeNow() { return E.suggestMode(nowMin(), S.day, S.settings); }
+function curMode() { return S.mode || modeNow(); }
+function modeTabs() {
+  const cur = curMode();
+  return h('div', { class: 'modes', role: 'tablist' }, [['morning', 'Morning'], ['after', 'After work'], ['bed', 'Bedtime']].map(([k, l]) => h('button', { class: 'mode' + (k === cur ? ' on' : ''), role: 'tab', 'aria-selected': k === cur ? 'true' : 'false', text: l, onclick: () => { S.mode = k; render(); } })));
+}
+function afterPlanNow() { const ev = S.rec.evening || {}; return E.afterWorkPlan(S.iso, S.settings, { workEnd: ev.workEnd, travelMin: ev.travelMin, route: ev.route }); }
+function eveningHero(hero, mode) {
+  const ev = S.rec.evening || {};
+  hero.append(h('div', { class: 'eyebrow', text: dateLine() }));
+  if (mode === 'after') {
+    const plan = afterPlanNow(), a = ev.after;
+    if (plan.type !== 'normal') {
+      hero.append(h('h1', { text: 'Sabbath' }), h('p', { class: 'sub', text: 'Worship, family and rest. Friday sunset to Saturday sunset.' }), h('button', { class: 'awake', text: 'See the sequence', onclick: () => nav('eveplan') }));
+    } else {
+      hero.append(h('h1', { text: 'After work' }), h('p', { class: 'sub', text: 'Work ends about ' + E.clock(E.minOf(ev.workEnd || S.settings.workEnd)) + ' · wind-down ' + E.clock(plan.windDown) + (a && a.done ? ' · done for tonight' : '') }),
+        h('button', { class: 'awake', text: a && a.started && !a.done ? 'Continue' : 'Plan tonight', onclick: () => nav(a && a.started && !a.done ? 'routine' : 'eveplan', { kind: 'after' }) }));
+      if (a && a.started && !a.done) hero.append(h('div', { class: 'fsub' }, h('button', { class: 'ghost', text: 'Change tonight’s plan', onclick: () => nav('eveplan') })));
+    }
+  } else {
+    const lights = E.minOf(S.day.sleep.lights), closed = S.rec.close && S.rec.close.at;
+    hero.append(h('h1', { text: 'Close the day' }), h('p', { class: 'sub', text: 'Screens off by ' + E.clock(lights - 30) + ' · lights out ' + E.clock(lights) + (closed ? ' · closed tonight' : '') }),
+      h('button', { class: 'awake', text: 'Close the day', onclick: () => nav('close') }),
+      h('div', { class: 'fsub' }, h('button', { class: 'ghost', text: 'Full bedtime routine', onclick: () => nav('routine', { kind: 'bed' }) })));
+  }
+}
+
+function renderEvePlan() {
+  const app = page('evening'), ev = evOf(), plan = afterPlanNow();
+  app.append(h('h1', { class: 'menuttl', text: plan.type === 'normal' ? 'After work' : 'Sabbath' }));
+  if (plan.type !== 'normal') {
+    app.append(h('div', { class: 'card' }, h('h3', { text: plan.type === 'sabbath' ? 'A day of rest' : 'Sabbath begins at sunset' }), plan.steps.map(s => h('div', { class: 'hrow' }, h('div', null, h('b', { text: s.title }), h('div', { class: 'note', style: 'margin:2px 0 0', text: s.lines[0] }))))));
+    plan.tentative.forEach(t => app.append(h('p', { class: 'note', text: t })));
+    return;
+  }
+  const inpEnd = h('input', { type: 'text', placeholder: '19:00', 'aria-label': 'Work ends' }); inpEnd.value = ev.workEnd || S.settings.workEnd;
+  inpEnd.addEventListener('change', () => { if (/^\d{1,2}:\d{2}$/.test(inpEnd.value)) { ev.workEnd = inpEnd.value.padStart(5, '0'); persist(); render(); } else toast('Use the form 19:00.'); });
+  const inpTr = h('input', { type: 'number', min: '0', max: '180', 'aria-label': 'Travel home in minutes' }); inpTr.value = ev.travelMin != null ? ev.travelMin : (S.settings.travelHomeMin != null ? S.settings.travelHomeMin : S.settings.walkMin);
+  inpTr.addEventListener('change', () => { const v = Math.max(0, Math.min(180, parseInt(inpTr.value, 10) || 0)); ev.travelMin = v; persist(); render(); });
+  app.append(h('div', { class: 'card' }, h('h3', { text: 'Tonight' }), h('label', { text: 'Work ends (24-hour time)' }), inpEnd, h('label', { text: 'Travel home (minutes)' }), inpTr,
+    plan.tentative.map(t => h('p', { class: 'note', text: t }))));
+  app.append(h('div', { class: 'card' }, h('h3', { text: 'The evening' }), plan.steps.map(s => h('div', { class: 'hrow' }, h('span', { text: E.clock(s.start) + '  ' + s.title }), h('span', { class: 'mute', text: s.min + ' min' })))));
+  if (plan.conflict) app.append(h('div', { class: 'prop down' }, h('p', { text: plan.conflict })));
+  app.append(h('div', { class: 'card' }, h('h3', { text: 'One route for tonight' }), h('p', { class: 'note', style: 'margin:0 0 4px', text: 'Pick one. Only one substantial thing fits after work.' }),
+    plan.routes.map(r => h('button', { class: 'routeopt' + (plan.route === r.id ? ' sel' : '') + (r.available && r.fits ? '' : ' off'), 'aria-pressed': plan.route === r.id ? 'true' : 'false', onclick: () => { if (r.available && r.fits) { ev.route = r.id; persist(); render(); } else toast(r.message); } },
+      h('div', { text: r.title }), h('div', { class: 'm', text: r.message })))));
+  app.append(h('div', { class: 'row' }, h('button', { class: 'btn primary', text: 'Start after work', onclick: () => { ev.route = plan.route; ev.after = ev.after && !ev.after.done ? ev.after : { idx: 0, steps: {}, started: Date.now() }; ev.after.planSteps = plan.steps; persist(); nav('routine', { kind: 'after' }); } })));
+}
+
+function routineSteps(kind) {
+  if (kind === 'bed') return E.bedtimeSteps(S.settings, S.day);
+  const ev = evOf(); return (ev.after && ev.after.planSteps) || afterPlanNow().steps;
+}
+function renderRoutine() {
+  const kind = S.params.kind === 'bed' ? 'bed' : 'after', ev = evOf(), run = ev[kind] = ev[kind] || { idx: 0, steps: {}, started: Date.now() };
+  const steps = routineSteps(kind), idx = Math.max(0, Math.min(run.idx || 0, steps.length - 1)), step = steps[idx], app = clearScreen();
+  app.append(h('div', { class: 'topbar' }, h('button', { class: 'backbtn', text: '← Back', onclick: back }), h('div', { class: 'ttl', text: kind === 'bed' ? 'Bedtime' : 'After work' }), menuBtn()));
+  const dots = h('div', { class: 'fdots' }); steps.forEach((s, i) => { const r = run.steps[s.id]; dots.append(h('span', { class: 'dot ' + (i === idx ? 'cur ' : '') + (r ? r.status : '') })); }); app.append(dots);
+  const go = (i) => { run.idx = i; persist(); render(); window.scrollTo(0, 0); };
+  const mark = (status) => { run.steps[step.id] = { status, at: Date.now() }; if (idx >= steps.length - 1) { run.done = Date.now(); persist(); toast(kind === 'bed' ? 'Day closed. Rest well.' : 'Done for tonight.'); S.view = 'home'; S.stack = []; render(); } else go(idx + 1); };
+  const body = h('div', { class: 'fbody' });
+  body.append(h('div', { class: 'group', text: step.group + (step.start != null ? ' · ' + E.clock(step.start) : '') }), h('h1', { class: 'title', text: step.title }), h('div', { class: 'lines' }, (step.lines || []).map(l => h('p', { text: l }))));
+  if (step.min) body.append(h('p', { class: 'note', text: 'About ' + step.min + ' min' }));
+  if (step.capture) body.append(captureEditor(step, S.iso));
+  if (step.close) body.append(h('button', { class: 'btn primary', style: 'margin-top:12px', text: 'Open Close the day', onclick: () => nav('close') }));
+  const nav3 = h('div', { class: 'fnav' }, h('button', { class: 'fside', text: '‹ Previous', disabled: idx === 0, onclick: () => go(idx - 1) }),
+    h('button', { class: 'fmain', text: idx >= steps.length - 1 ? 'Finish' : 'Done', onclick: () => mark('done') }),
+    h('button', { class: 'fside', text: 'Next ›', disabled: idx >= steps.length - 1, onclick: () => go(idx + 1) }));
+  app.append(h('div', { class: 'fstage' }, body, h('div', { class: 'factions', style: 'bottom:0' }, nav3, h('div', { class: 'fsub' }, h('button', { class: 'ghost', text: 'Skip', onclick: () => mark('skipped') }), h('button', { class: 'ghost', text: 'Read aloud', onclick: () => say(step.title + '. ' + (step.lines || []).join(' ')) })),
+    h('p', { class: 'note', style: 'text-align:center', text: 'Next only moves on; it does not mark the step done.' }))));
+}
+
+function renderClose() {
+  const app = page('close'), rec = S.rec, sum = E.closeSummary(rec), had = rec.close;
+  app.append(h('h1', { class: 'menuttl', text: 'Close the day' }));
+  app.append(h('div', { class: 'card' }, h('p', { class: 'note', style: 'margin:0 0 8px', text: 'A short reflection the app writes from what you recorded. It is not a counselor or a person, and no AI service is used here.' }), h('p', { style: 'font-size:20px', text: sum.text })));
+  const imp = h('textarea', { placeholder: 'A few words, or skip' }), adj = h('textarea', { placeholder: 'One small thing, or skip' });
+  imp.value = (had && had.important) || ''; adj.value = (had && had.adjust) || '';
+  app.append(h('div', { class: 'card' }, h('label', { text: 'What felt most important today? (optional)' }), withMic(imp, 'cl-imp'), h('label', { text: 'What is one small adjustment that would help tomorrow? (optional)' }), withMic(adj, 'cl-adj'),
+    h('p', { class: 'note', text: 'If you pray, you might give thanks for one thing from today.' })));
+  app.append(h('div', { class: 'row' }, h('button', { class: 'btn primary', text: 'Save and finish', onclick: () => { Voice.stopField(); if (imp.value.trim() || adj.value.trim()) { rec.close = { important: imp.value.trim(), adjust: adj.value.trim(), at: Date.now() }; } else rec.close = { at: Date.now() }; persist(); toast('Saved on this device. Rest well.'); goTop('home'); } }),
+    h('button', { class: 'btn', text: 'Close without saving', onclick: () => { Voice.stopField(); toast('Day closed. Nothing was saved. Rest well.'); goTop('home'); } })));
+  if (had && (had.important || had.adjust)) app.append(h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'ghost', text: 'Delete this entry', onclick: () => { rec.close = undefined; persist(); toast('Deleted.'); render(); } })));
+  app.append(h('p', { class: 'note', text: 'Only your own words and the steps you marked are used. Saved on this device only. If you are in immediate danger, contact your local emergency services or someone you trust right now.' }));
+}
+
+function speakIf(text) { if (!S.settings.voice) { toast('Voice is off. Turn it on at the bottom of a morning step, or in Settings.'); return; } unlockAudio(); say(text); }
+function renderRecipe() {
+  const R = S.recipe = S.recipe || { id: E.recipeOfDay(S.iso).id, servings: 1, idx: 0, timerEnd: null };
+  const r = E.recipeById(R.id), sc = E.recipeScaled(r, R.servings), app = page('recipe');
+  R.idx = Math.max(0, Math.min(R.idx, r.steps.length - 1)); const step = r.steps[R.idx];
+  app.append(h('div', { class: 'seg', style: 'margin:4px 0 12px' }, E.RECIPES.map(x => h('button', { class: 'btn small' + (x.id === R.id ? ' sel' : ''), text: x.short, onclick: () => { S.recipe = { id: x.id, servings: R.servings, idx: 0, timerEnd: null }; render(); } }))));
+  app.append(h('h1', { class: 'menuttl', style: 'font-size:28px', text: r.title }));
+  app.append(h('p', { class: 'note', style: 'margin:0 0 8px', text: r.time + ' · ' + r.equipment.join(', ') }));
+  app.append(h('div', { class: 'row', style: 'align-items:center;margin:6px 0 4px' }, h('span', { class: 'mute', style: 'flex:1 1 auto', text: 'Servings' }), h('button', { class: 'btn small', style: 'flex:none;width:52px', text: '−', 'aria-label': 'Fewer servings', disabled: R.servings <= 1, onclick: () => { R.servings--; render(); } }), h('b', { style: 'flex:none;min-width:28px;text-align:center;font-size:20px', text: String(R.servings) }), h('button', { class: 'btn small', style: 'flex:none;width:52px', text: '+', 'aria-label': 'More servings', disabled: R.servings >= 6, onclick: () => { R.servings++; render(); } })));
+  app.append(section('rc_ing', 'Ingredients', R.servings + (R.servings === 1 ? ' serving' : ' servings'), () => [h('ul', { class: 'ing' }, sc.ingredients.map(i => h('li', { text: i.text }))), h('p', { class: 'note', text: 'Allergens: ' + r.allergens.join(' ') }), r.notes.map(n => h('p', { class: 'note', text: n }))], true));
+  const tim = step.timer ? (R.timerEnd ? h('div', { class: 'timer', style: 'font-size:56px', id: 'rtimer', text: mmss(Math.max(0, R.timerEnd - Date.now())) }) : h('button', { class: 'btn small', text: 'Start a timer: ' + step.timer.label, onclick: () => { unlockAudio(); R.timerEnd = Date.now() + step.timer.min * 60000; render(); } })) : null;
+  app.append(h('div', { class: 'card' }, h('div', { class: 'group', text: 'Step ' + (R.idx + 1) + ' of ' + r.steps.length }), h('p', { class: 'rstep', text: step.text }), tim,
+    h('div', { class: 'fnav', style: 'margin-top:12px' }, h('button', { class: 'fside', style: 'min-height:56px', text: '‹ Previous', disabled: R.idx === 0, onclick: () => { R.idx--; R.timerEnd = null; render(); } }), h('button', { class: 'btn primary', style: 'flex:2 1 0', text: 'Read this step', onclick: () => speakIf(E.recipeSpeech(r, R.servings, R.idx)) }), h('button', { class: 'fside', style: 'min-height:56px', text: 'Next ›', disabled: R.idx >= r.steps.length - 1, onclick: () => { R.idx++; R.timerEnd = null; render(); } }))));
+  app.append(h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Read the whole recipe', onclick: () => speakIf(E.recipeSpeech(r, R.servings)) }), h('button', { class: 'btn small', text: 'Stop voice', onclick: () => Voice.stopSpeech() })));
+  app.append(section('rc_all', 'All steps', null, () => r.steps.map((s, i) => h('button', { class: 'planrow', onclick: () => { R.idx = i; R.timerEnd = null; render(); } }, h('div', { class: 't', text: String(i + 1) }), h('div', { class: 'nm', text: s.text }))), false));
+  app.append(h('p', { class: 'note', text: E.RECIPE_FOOTER + ' Picking a recipe does not mark a meal eaten.' }));
 }
 
 // ---------- READER: read any step of any day, without touching the clock ----------
@@ -1388,7 +1638,7 @@ function renderVoice() {
 }
 function render() {
   if (!S.ready) return;
-  const views = { home: renderHome, menu: renderMenu, flow: S.flow.st.status === 'running' ? renderFlow : renderHome, done: renderDone, settings: renderSettings, checkin: renderCheckin, review: renderReview, habits: renderHabits, pulse: renderPulse, history: renderHistory, day: renderDay, reader: renderReader };
+  const views = { home: renderHome, menu: renderMenu, eveplan: renderEvePlan, routine: renderRoutine, close: renderClose, recipe: renderRecipe, flow: S.flow.st.status === 'running' ? renderFlow : renderHome, done: renderDone, settings: renderSettings, checkin: renderCheckin, review: renderReview, habits: renderHabits, pulse: renderPulse, history: renderHistory, day: renderDay, reader: renderReader };
   (views[S.view] || renderHome)();
   const vh = $('#vhost'); if (vh) vh.style.display = (S.view === 'flow' && S.flow.st.status === 'running') ? '' : 'none';   // the voice bar belongs to the running flow only
   updateLive();
@@ -1406,6 +1656,7 @@ function updateLive() {
     } else if (f.day.leaveByMin != null && f.st.status === 'done') { chip.className = 'chip ok'; chip.textContent = 'Done'; }
     else { chip.style.display = 'none'; }
   }
+  const rt = $('#rtimer'); if (rt && S.recipe && S.recipe.timerEnd) { const left = S.recipe.timerEnd - now; if (left <= 0) { S.recipe.timerEnd = null; beep(880, 450, 0.18); toast('Timer finished. Check that it is really done.'); if (S.view === 'recipe') render(); } else rt.textContent = mmss(left); }
   const t = $('#timer'); if (t && f.st.phase === 'step') { t.textContent = mmss(f.remainingMs(now) || 0); }
   if (f.st.phase === 'countdown') {
     const msg = $('#cdmsg'), bar = $('#cdbar'), left = Math.max(0, f.st.cdEnds - now), next = S.day.steps[f.st.nextIdx];
