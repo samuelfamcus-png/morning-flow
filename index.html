@@ -81,6 +81,8 @@ pre.out{white-space:pre-wrap;background:var(--card2);border:1px solid var(--line
 .scripture .src{font-size:13px;color:var(--mute);margin-bottom:8px}
 .scripture p{margin:0 0 10px;font-size:20px;line-height:1.55}
 .scripture sup{color:var(--blue);font-size:12px;margin-right:4px;font-weight:700}
+.chk{display:flex;gap:12px;align-items:flex-start;margin:0;padding:12px 0;border-top:1px solid var(--line);color:var(--ink);font-size:17px}.chk.done{color:var(--mute)}.chk .m{margin:2px 0 0}.chk input{width:26px;height:26px;flex:none;margin-top:2px}
+.goalrow{display:flex;gap:8px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}.goalrow .gl{flex:1}.goalrow .btn{min-height:44px;min-width:44px;padding:0 12px}
 .week{display:flex;gap:6px}.week button{flex:1;min-height:64px;border-radius:12px;border:1px solid var(--line);background:var(--card2);color:var(--ink);font:inherit;font-size:13px;cursor:pointer;padding:4px 0}
 .week button b{display:block;font-size:17px}
 .week button.today{border-color:var(--blue)}.week button.ok b{color:var(--accent)}.week button.part b{color:var(--warn)}
@@ -126,6 +128,7 @@ body{background:radial-gradient(1100px 560px at 50% -8%,#17222e 0%,var(--bg) 62%
 .fside{white-space:nowrap}
 .micwrap{position:relative}
 .micbtn{display:block;margin:6px 0 0 auto;min-height:40px;border:1px solid var(--line);color:var(--ink);background:rgba(255,255,255,.04);font-size:15px}
+.micbtn.big{display:block;width:100%;margin:8px 0 0;min-height:52px;font-size:17px}
 .micbtn.on{background:var(--bad);color:#fff;border-color:transparent}
 .fmain{display:block;width:100%;min-height:72px;border:0;border-radius:999px;font:inherit;font-size:22px;font-weight:650;background:var(--accent);color:var(--accent-ink);cursor:pointer;box-shadow:0 12px 44px rgba(110,231,183,.18)}
 .fsub{display:flex;flex-wrap:wrap;justify-content:center;gap:2px;margin-top:8px}
@@ -139,6 +142,7 @@ body{background:radial-gradient(1100px 560px at 50% -8%,#17222e 0%,var(--bg) 62%
 .menuttl{font-size:32px;font-weight:300;margin:8px 0 14px}
 .vbar{background:rgba(11,14,19,.88);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
 .vbar .btn{min-height:40px;font-size:15px;padding:0 14px;border-radius:12px}
+.vbar .in.wrap{flex-wrap:wrap}.vbar .in.wrap .btn{padding:0 11px;font-size:14px}.vbar .in.wrap .st{flex:1 1 100%;white-space:normal;font-size:12.5px;line-height:1.3}
 .modes{display:flex;gap:6px;justify-content:center;margin:2px 0 0;flex-wrap:wrap}
 .mode{flex:none;min-height:40px;padding:0 16px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--mute);font:inherit;font-size:15px;cursor:pointer}
 .mode.on{background:rgba(110,231,183,.12);color:var(--accent);border-color:#1f6b52}
@@ -325,6 +329,17 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
 
   // ---------- today's one move: chosen by the real state of TRAIBUY (status.json), by simple visible rules ----------
   function pickMove(status, iso) {
+    // 1) the plan fed by the CEO panel (only what is being worked on now, plus grave alerts): the first thing still open today
+    const pl = status && status.plan;
+    if (pl && pl.sprint) {
+      const items = (pl.today || []).filter(x => x.kind !== 'holiday'), open = items.filter(x => !x.done), doneN = items.length - open.length;
+      const pf = [pl.sprint.name + ', day ' + pl.sprint.day_n + ' of ' + pl.sprint.days + '.'];
+      if (items.length) pf.push(doneN + ' of ' + items.length + ' planned items done today.');
+      const bad = (pl.alerts || [])[0];
+      if (bad) return { kind: 'alert', title: 'Important: ' + bad.text, why: 'The CEO panel flagged a grave problem (' + bad.area + '). Check it before the plan.', facts: pf, source: 'plan' };
+      if (open.length) { const x = open[0]; return { kind: 'plan', title: (x.time ? x.time + ' · ' : '') + x.label, why: 'Next open item in today\'s plan from your CEO panel.', facts: pf, source: 'plan' }; }
+      if (items.length) return { kind: 'plan-done', title: 'Everything planned for today is done. Choose one small follow-up, or rest.', why: 'The plan has nothing left open today.', facts: pf, source: 'plan' };
+    }
     const t = status && status.traibuy, facts = [], day = Math.floor(parseIso(iso).getTime() / 86400000);
     const fallback = { kind: 'default', title: 'Pick the single smallest action that moves TRAIBUY most today.', why: 'No live data was available, so choose it yourself: one action you can finish.', facts, source: 'manual' };
     if (!t) return fallback;
@@ -941,6 +956,65 @@ function beep(freq, ms, vol) {
 const Voice = {
   tts: null, dict: null, SR: null, synth: null, mode: 'none', listening: false, rec: null, wantNative: false, speaking: false, heard: '',
   target: null, fieldRec: null,                      // voice typing into a text box (separate from the step commands)
+  paused: false, wantRec: false, el: null, cache: new Map(), recCtl: null, stream: null,
+  // natural voice: the same server voice as the Academy (/api/ai/speak, Gemini), cached so "Read again" costs nothing
+  async playServer(text) {
+    let url = this.cache.get(text);
+    if (!url) {
+      const r = await fetch('/api/ai/speak', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, lang: 'en' }) });
+      if (!r.ok) throw new Error('voice ' + r.status);
+      url = URL.createObjectURL(await r.blob()); this.cache.set(text, url);
+    }
+    this.el = this.el || new Audio();               // one element for the whole session, so the phone lets it keep playing
+    const a = this.el; a.src = url; a.playbackRate = Number(S.settings.rate) || 1;
+    await new Promise((res, rej) => { a.onended = res; a.onerror = () => rej(new Error('audio')); a.onpause = res; a.play().catch(rej); });
+  },
+  bestVoice() {                                      // when the server voice is unavailable: the nicest voice the phone has
+    const vs = (this.synth && this.synth.getVoices && this.synth.getVoices()) || [];
+    const en = vs.filter(v => /^en/i.test(v.lang));
+    const pref = [/natural|neural|online/i, /google (us|uk) english/i, /samantha|ava|allison|aria|jenny|serena|karen|daniel/i];
+    for (const re of pref) { const v = en.find(x => re.test(x.name)); if (v) return v; }
+    return en[0] || null;
+  },
+  recOK() { return !!(window.MediaRecorder && navigator.mediaDevices && navigator.mediaDevices.getUserMedia); },
+  // record one phrase (stops after a pause in speech) and turn it into text with the server (same free route as the Academy)
+  recordPhrase(o) {
+    o = o || {}; const self = this; let stopped = false, mr = null, chunks = [], ctx = null, timer = null, heardSpeech = false;
+    const ctl = { stop() { stopped = true; try { if (mr && mr.state !== 'inactive') mr.stop(); } catch (e) {} } };
+    const promise = (async () => {
+      if (!self.stream || !self.stream.active) self.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+      const mime = mimes.find(m => window.MediaRecorder.isTypeSupported(m)) || '';
+      mr = mime ? new MediaRecorder(self.stream, { mimeType: mime }) : new MediaRecorder(self.stream);
+      mr.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+      const done = new Promise(res => { mr.onstop = res; });
+      let an = null, buf = null, quiet = 0; const t0 = Date.now();
+      try { ctx = new (window.AudioContext || window.webkitAudioContext)(); const src = ctx.createMediaStreamSource(self.stream); an = ctx.createAnalyser(); an.fftSize = 1024; src.connect(an); buf = new Uint8Array(an.fftSize); } catch (e) { an = null; }
+      mr.start();
+      timer = setInterval(() => {
+        if (stopped) return;
+        const age = Date.now() - t0;
+        if (an) {
+          an.getByteTimeDomainData(buf); let peak = 0; for (let i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs(buf[i] - 128));
+          if (peak > 14) { heardSpeech = true; quiet = 0; } else quiet += 100;
+        }
+        const idle = o.waitMs || 7000, endAfter = o.silenceMs || 1200;
+        if ((heardSpeech && quiet >= endAfter) || (!heardSpeech && age >= idle) || age >= (o.maxMs || 15000)) ctl.stop();
+      }, 100);
+      await done; clearInterval(timer); try { if (ctx) ctx.close(); } catch (e) {}
+      if (!heardSpeech && an && !o.always) return '';
+      const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' }); if (!blob.size) return '';
+      const r = await fetch('/api/ai/transcribe?lang=' + ((S.settings.listenLang || 'en-US').slice(0, 2)), { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': blob.type || 'audio/webm' }, body: blob });
+      const j = await r.json().catch(() => ({})); return j && j.ok && j.text ? String(j.text) : '';
+    })();
+    return { promise, stop: ctl.stop };
+  },
+  recLoop() {                                        // hands-free listening on phones without browser speech recognition
+    if (!this.wantRec || this.speaking || this.recCtl) return;
+    const c = this.recordPhrase({}); this.recCtl = c; this.listening = true; renderVoice();
+    c.promise.then(t => { this.recCtl = null; if (t) handleHeard(t); }).catch(e => { this.recCtl = null; if (e && /NotAllowed|Permission/.test(e.name || '')) { this.wantRec = false; toast('Microphone is blocked here. Use the buttons.'); } })
+      .finally(() => { this.recCtl = null; if (this.wantRec) setTimeout(() => this.recLoop(), 250); else { this.listening = false; renderVoice(); } });
+  },
   fieldActive(id) { return !!(this.target && this.target.id === id && (this.fieldRec || this.listening)); },
   stopField() {
     this.target = null;
@@ -968,6 +1042,15 @@ const Voice = {
       } catch (e) { this.fieldRec = null; this.target = null; refreshMics(); toast('Could not start the microphone. You can still type.'); }
       return;
     }
+    if (this.recOK()) {                              // no browser speech recognition: record, then the server writes it down
+      if (this.wantRec) this.toggle();
+      this.target = { id }; refreshMics(); toast('Listening… tap Stop when you finish.');
+      const c = this.recordPhrase({ silenceMs: 2200, waitMs: 9000, maxMs: 40000, always: true }); this.fieldRec = { stop: () => c.stop() };
+      c.promise.then(t => { if (t) appendField(id, t); else toast('I did not catch that. Try again.'); })
+        .catch(() => toast('Microphone is blocked here. You can still type.'))
+        .finally(() => { this.fieldRec = null; this.target = null; refreshMics(); });
+      return;
+    }
     toast('Voice typing is not available on this device. You can still type.');
   },
   init() {
@@ -983,16 +1066,21 @@ const Voice = {
       }).catch(() => {});
     }
   },
-  listenKind() { if (this.dict) return 'dict'; if (this.SR) return 'native'; return 'none'; },
+  listenKind() { if (this.dict) return 'dict'; if (this.SR) return 'native'; if (this.recOK()) return 'rec'; return 'none'; },
   async say(text) {
     if (!S.settings.voice || !text) return;
     text = String(text).slice(0, 1900);
     if (this.target) this.stopField();             // never let the microphone hear the app speaking
     if (this.listening && this.dict) { try { await this.dict.stop(); } catch (e) {} this.listening = false; renderVoice(); }
     if (this.wantNative && this.rec) { try { this.rec.stop(); } catch (e) {} }
+    if (this.recCtl) { this.recCtl.stop(); this.recCtl = null; }
     this.speaking = true;
     try {
       if (this.tts) await this.tts.speak(text, { rate: Number(S.settings.rate) || 1, language: 'en' });
+      else if (window.__LIFEOS_FEED && this.serverOK !== false) {
+        try { await this.playServer(text); }
+        catch (e) { if (this.speaking === false) return; if (!/audio/.test(String(e && e.message))) this.serverOK = false; setTimeout(() => { this.serverOK = undefined; }, 120000); await this.synthSay(text); }
+      }
       else if (this.synth) await new Promise(res => { this.synth.cancel(); const u = new SpeechSynthesisUtterance(text); u.rate = Number(S.settings.rate) || 1; u.onend = res; u.onerror = res; this.synth.speak(u); });
     } catch (e) {
       if (e && e.code === 'not_granted') this.tts = null;
@@ -1000,6 +1088,10 @@ const Voice = {
     }
     this.speaking = false;
     if (this.wantNative) setTimeout(() => this.startNative(), 300);
+    if (this.wantRec) setTimeout(() => this.recLoop(), 300);
+  },
+  synthSay(text) {
+    return new Promise(res => { if (!this.synth) return res(); this.synth.cancel(); const u = new SpeechSynthesisUtterance(text); const v = this.bestVoice(); if (v) u.voice = v; u.rate = Number(S.settings.rate) || 1; u.onend = res; u.onerror = res; this.synth.speak(u); });
   },
   async sayVerses(text, limit) {                 // long reading, verse by verse (each call stays under the 2,000-character limit)
     if (!text) return;
@@ -1017,7 +1109,7 @@ const Voice = {
     } catch (e) { /* stopped by the viewer, or not available */ }
     this.speaking = false;
   },
-  stopSpeech() { try { if (this.tts) this.tts.stop(); } catch (e) {} try { if (this.synth) this.synth.cancel(); } catch (e) {} },
+  stopSpeech() { try { if (this.tts) this.tts.stop(); } catch (e) {} try { if (this.synth) this.synth.cancel(); } catch (e) {} try { if (this.el) { this.el.onpause = null; this.el.pause(); } } catch (e) {} this.speaking = false; },
   startNative() {
     if (!this.SR || !this.wantNative || this.speaking) return;
     try {
@@ -1030,6 +1122,7 @@ const Voice = {
   },
   toggle() {                       // called straight from a click
     if (this.target) { this.stopField(); return; }
+    if (this.wantRec) { this.wantRec = false; if (this.recCtl) this.recCtl.stop(); this.listening = false; renderVoice(); return; }
     if (this.listening || this.wantNative) {
       this.wantNative = false; try { if (this.rec) this.rec.stop(); } catch (e) {}
       if (this.dict) { try { this.dict.stop(); } catch (e) {} }
@@ -1037,6 +1130,7 @@ const Voice = {
     }
     if (this.dict) { this.dict.start().catch(err => { toast(err && err.code === 'not_granted' ? 'Microphone permission was declined.' : 'Could not start listening. Try again.'); }); return; }
     if (this.SR) { this.wantNative = true; this.startNative(); return; }
+    if (this.recOK()) { this.wantRec = true; this.recLoop(); return; }
     toast('Voice input is not available on this device. The buttons work the same way.');
   },
 };
@@ -1048,18 +1142,51 @@ function appendField(id, text) {
   ta.dispatchEvent(new Event('input'));            // the box's own handler saves it
 }
 function refreshMics() {
-  document.querySelectorAll('button[data-mic]').forEach(b => { const on = Voice.fieldActive(b.dataset.mic); b.classList.toggle('on', on); b.textContent = on ? 'Stop' : 'Speak'; });
+  document.querySelectorAll('button[data-mic]').forEach(b => { const on = Voice.fieldActive(b.dataset.mic); b.classList.toggle('on', on); b.textContent = on ? 'Stop' : (b.dataset.label || 'Speak'); });
 }
-function withMic(ta, id) {
+function withMic(ta, id, label) {
   ta.setAttribute('data-micid', id);
-  const b = h('button', { class: 'ghost micbtn', type: 'button', 'data-mic': id, text: 'Speak', 'aria-label': 'Speak instead of typing', onclick: () => Voice.dictate(id) });
+  const b = h('button', { class: label ? 'btn micbtn big' : 'ghost micbtn', type: 'button', 'data-mic': id, 'data-label': label || '', text: label || 'Speak', 'aria-label': 'Speak instead of typing', onclick: () => Voice.dictate(id) });
   if (Voice.fieldActive(id)) { b.classList.add('on'); b.textContent = 'Stop'; }
   return h('div', { class: 'micwrap' }, ta, b);
 }
 
+function botName() { return (S.settings.botName || 'CEO').trim() || 'CEO'; }
+function parseTaskCommand(text) {
+  const t = ' ' + String(text || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[.,!?¿¡'’]/g, '').replace(/\s+/g, ' ').trim() + ' ';
+  const has = re => re.test(t);
+  const a = t.match(/ (?:my )?(?:answer|note|respuesta|nota)(?: is| es)? (.{2,})$/);
+  if (a) return { cmd: 'answer', text: a[1].trim() };
+  if (has(/ stop listening | voice mode off | dejar de escuchar | deja de escuchar /)) return { cmd: 'stoplisten' };
+  if (has(/ pause | pausa | pausar | hold on | wait | stop | quiet | silence | espera | callate /)) return { cmd: 'pause' };
+  if (has(/ previous | go back | back | anterior | atras /)) return { cmd: 'previous' };
+  if (has(/ skip | omitir | saltar | salta /)) return { cmd: 'skip' };
+  if (has(/ done | finished | complete | completed | listo | lista | hecho | termine /)) return { cmd: 'done' };
+  if (has(/ next | siguiente | forward | continue | continuar | vamos /)) return { cmd: 'next' };
+  if (has(/ repeat | again | read it | read that | say that | repite | repetir | otra vez | lee /)) return { cmd: 'repeat' };
+  return null;
+}
+function wakeHeard(text) {
+  const t = ' ' + String(text || '').toLowerCase().replace(/[.,!?'’]/g, ' ').replace(/\s+/g, ' ') + ' ';
+  return t.includes(' ' + botName().toLowerCase() + ' ') || / activate | resume | wake up | start again | continue | continuar | activar | reanudar /.test(t);
+}
 function handleHeard(text) {
-  const cmd = E.parseCommand(text);
   Voice.heard = text; renderVoice();
+  if (S.view === 'next' && S.taskCtl) {
+    const c = S.taskCtl;
+    if (Voice.paused) {
+      if (wakeHeard(text)) { Voice.paused = false; renderVoice(); toast('Back. Listening.'); say('Back. I am listening.'); }
+      return;                                        // paused: only the name or "activate" wakes it
+    }
+    const pc = parseTaskCommand(text);
+    if (!pc) { toast('Heard: "' + text + '". Say done, next, previous, skip, pause, read again, or "answer" and then your answer.'); return; }
+    if (pc.cmd === 'stoplisten') { Voice.toggle(); return; }
+    if (pc.cmd === 'pause') { Voice.stopSpeech(); Voice.paused = true; renderVoice(); toast('Paused. Say "' + botName() + '" or "activate" to continue.'); return; }
+    if (pc.cmd === 'answer') { const el = document.querySelector('[data-micid="taskans"]'); if (el) { appendField('taskans', pc.text); toast('Added to your answer.'); } return; }
+    ({ done: c.done, skip: c.skip, previous: c.prev, next: c.next, repeat: c.read })[pc.cmd]();
+    return;
+  }
+  const cmd = E.parseCommand(text);
   if (!cmd) { toast('Heard: "' + text + '". Say next, more time, stay, pause or skip.'); return; }
   if (cmd === 'stoplisten') { Voice.toggle(); return; }
   act(cmd);
@@ -1120,16 +1247,16 @@ function trialLine() {
   return td >= 1 && td <= S.settings.trialDays ? 'Trial day ' + td + ' of ' + S.settings.trialDays : (td < 1 ? 'Trial starts ' + S.settings.trialStart : 'After the 2-week trial (day ' + td + ')');
 }
 function dateLine() { const d = new Date(); return E.DAYNAME[d.getDay()] + ', ' + d.getDate() + ' ' + d.toLocaleString('en-US', { month: 'long' }); }
-function hasSuggestions() { return proposals().length > 0 || !!(E.sleepProposal(S.hist, S.iso, S.settings.sleepStage) && !S.rec.deferProposal); }
+function hasSuggestions() { return !!(S.status && S.status.plan && (S.status.plan.alerts || []).length) || proposals().length > 0 || !!(E.sleepProposal(S.hist, S.iso, S.settings.sleepStage) && !S.rec.deferProposal); }
 function menuBtn() {
   return h('button', { class: 'iconbtn', id: 'menubtn', 'aria-label': 'Menu', onclick: () => nav('menu') }, h('span', { class: 'bars' }), hasSuggestions() ? h('span', { class: 'badge2' }) : null);
 }
 function clearScreen() { const app = $('#app'); app.textContent = ''; app.style.paddingBottom = ''; $('#cdhost').textContent = ''; return app; }
-const TITLES = { evening: 'After work', close: 'Close the day', recipe: 'Breakfast', habits: 'Habits', pulse: 'Pulse', history: 'History', review: 'Weekly review', settings: 'Settings' };
+const TITLES = { next: 'Next task', evening: 'After work', close: 'Close the day', recipe: 'Breakfast', habits: 'Habits', pulse: 'Pulse', history: 'History', review: 'Weekly review', settings: 'Settings' };
 // inner screens: Back on the left, the menu button on the right
 function page(active, withBack) {
-  const app = clearScreen();
-  app.append(h('div', { class: 'topbar' }, h('button', { class: 'backbtn', text: '← ' + (typeof withBack === 'string' ? withBack : 'Back'), onclick: back }), h('div', { class: 'ttl', text: TITLES[active] || '' }), menuBtn()));
+  const app = clearScreen(), ceoRoot = window.__LIFEOS_FEED && active === 'next' && !S.stack.length;
+  app.append(h('div', { class: 'topbar' }, ceoRoot ? h('div', { class: 'brand', text: 'CEO' }) : h('button', { class: 'backbtn', text: '← ' + (typeof withBack === 'string' ? withBack : 'Back'), onclick: back }), h('div', { class: 'ttl', text: TITLES[active] || '' }), menuBtn()));
   return app;
 }
 // a collapsible card; the body is only built when first opened, and the open/closed choice is remembered
@@ -1222,18 +1349,19 @@ function finishedHero(hero) {
     S.restartArmed = false; S.rec.runs = (S.rec.runs || []).concat([{ wakeAt: st.wakeAt, leaveAt: st.leaveAt, counts: counts(S.rec) }]);
     S.rec.flow = undefined; S.rec.snap = undefined; setupDay(); persist(S.iso); S.behindWarned = false; S.view = 'home'; render(); } });
   hero.append(h('div', { class: 'fsub', style: 'margin-top:18px' }, h('button', { class: 'ghost', text: 'Read it again', onclick: () => nav('reader', { iso: S.iso, idx: 0 }) }), again, h('button', { class: 'ghost', text: 'Evening check-in', onclick: () => nav('checkin') })));
+  const nt = nextTaskBtn(); if (nt) hero.append(nt);
 }
 function renderHome() {
   const d = S.day, st = S.flow.st, app = clearScreen(), hour = new Date().getHours();
   app.append(h('div', { class: 'topbar' }, h('div', { class: 'brand', text: 'LIFE OS' }), menuBtn()), modeTabs());
   const hero = h('div', { class: 'hero' }); app.append(hero);
-  if (curMode() !== 'morning') return eveningHero(hero, curMode());
+  if (curMode() !== 'morning') { eveningHero(hero, curMode()); const nt0 = nextTaskBtn(); if (nt0) hero.append(nt0); return; }
   if (E.isSabbath(Date.now()) || d.type === 'sabbath') {
     hero.append(h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: 'Sabbath rest' }), h('p', { class: 'sub', text: 'Worship, family and rest come first. Friday sunset to Saturday sunset.' }));
   } else if (st.status === 'idle') {
     const greet = hour < 12 ? 'Good morning' : (hour < 18 ? 'Good afternoon' : 'Good evening');
-    hero.append(h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: greet + (Store.owner ? ', Sam' : '') }), h('p', { class: 'sub', text: trialLine() }),
-      h('button', { class: 'awake', id: 'awakebtn', text: "I'm awake", onclick: () => act('awake') }));
+    hero.append(h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: greet + (Store.owner ? ', Sam' : '') }), h('p', { class: 'sub', text: trialLine() }), S.settings.followUp ? h('p', { class: 'note', text: 'Reminder: ' + S.settings.followUp }) : document.createComment(''),
+      h('button', { class: 'awake', id: 'awakebtn', text: "I'm awake", onclick: () => act('awake') }), nextTaskBtn());
   } else if (st.status === 'running') {
     const cur = d.steps[st.idx];
     hero.append(h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: 'Your morning is running' }), h('p', { class: 'sub', text: cur ? 'Now: ' + cur.title : '' }),
@@ -1256,7 +1384,9 @@ function renderMenu() {
   app.append(h('div', { class: 'topbar' }, h('button', { class: 'backbtn', text: '✕ Close', onclick: back }), h('div', { class: 'ttl', text: '' }), h('span', { style: 'width:46px;flex:none' })));
   app.append(h('h1', { class: 'menuttl', text: 'Menu' }));
   const wrap = h('div', { class: 'menu' }); app.append(wrap);
+  if (window.__LIFEOS_FEED) { wrap.append(planSection(), mrow('Settings', 'Voice, name and daily focus', () => nav('settings')), mrow('Sign out', 'Use another account', () => { fetch('/api/staff/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {}).then(() => { S.feedAuth = false; S.status = Object.assign({}, S.status, { plan: null }); S.stack = []; S.view = 'next'; render(); }); })); return; }
   const sg = suggestionCards();
+  if (window.__LIFEOS_FEED) wrap.append(planSection());
   if (sg.length) wrap.append(section('m_sug', 'Suggested changes', 'You decide; nothing changes by itself', () => sg, true));
   wrap.append(section('m_today', 'Today', 'Plan, one move, tonight', () => {
     const out = [];
@@ -1287,6 +1417,209 @@ function renderMenu() {
   wrap.append(section('m_sys', 'Connected systems', 'What the live data says', () => [mrow('Pulse', 'Site, SOPs, orders', () => nav('pulse'))], false));
   wrap.append(section('m_set', 'Settings', 'Voice, times, backup', () => [mrow('Settings', 'Voice, walk time, trial, backup and restore', () => nav('settings'))], false));
   wrap.append(h('p', { class: 'note', id: 'storenote', text: storeNote() }));
+}
+// ---------- the plan fed by the CEO panel (only what is being worked on, plus grave alerts); marks go back to the CEO ----------
+async function ceoPost(url, body) {
+  const r = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  let j = {}; try { j = await r.json(); } catch (e) {}
+  if (!r.ok || j.ok === false) throw new Error(j.error || ('Error ' + r.status));
+  return j;
+}
+function planSig(pl) { return JSON.stringify([pl.sprint, (pl.today || []).map(x => x.key + x.done), (pl.goals || []).map(g => g.value), (pl.areas || []).map(a => a.done + a.steps.map(x => x.answer || '').join('|')), (pl.today || []).map(x => x.answer || ''), pl.alerts]); }
+// one task at a time: every category is a queue. Done brings the next one; Skip sends this one to the back of the same queue
+function shortCat(l) { return String(l).split(/ \(|: /)[0].trim(); }
+function planCats() {
+  const pl = S.status && S.status.plan; if (!pl || !pl.sprint) return [];
+  const sid = pl.sprint.id, skip = (S.settings.ui.skip = S.settings.ui.skip || {});
+  const mk = (id, label, items) => {
+    const open = items.map((x, i) => ({ x, i })).filter(o => !o.x.ref.done).sort((a, b) => ((skip[a.x.k] || 0) - (skip[b.x.k] || 0)) || a.i - b.i).map(o => o.x);
+    return { id, label, open, total: items.length, done: items.filter(x => x.ref.done), all: items };
+  };
+  const cats = [];
+  cats.push(mk('today', 'Today', (pl.today || []).filter(x => x.kind !== 'holiday').map(x => ({ k: x.key, label: x.label, time: x.time, link: x.link, sprint: x.sprint || sid, ref: x }))));
+  (pl.areas || []).forEach(a => cats.push(mk(a.id, shortCat(a.label), a.steps.map(s => ({ k: s.id, label: s.label, time: '', link: s.link, sprint: sid, ref: s })))));
+  return cats.filter(c => c.total > 0);
+}
+function openCount() { return planCats().reduce((n, c) => n + c.open.length, 0); }
+async function planSet(sprintId, key, item, want) {
+  const was = !!item.done; item.done = want;
+  try { await ceoPost('/api/ceo/plan/toggle', { sprint: sprintId, key, done: want }); S.planSig = planSig(S.status.plan); if (S.flow.st.status === 'idle') setupDay(); }
+  catch (e) { item.done = was; toast('Could not save: ' + e.message); }
+  render();
+}
+function nextTaskBtn() {
+  if (!window.__LIFEOS_FEED || !S.status || !S.status.plan || !S.status.plan.sprint) return document.createComment('');
+  const c = planCats().find(x => x.open.length); if (!c) return document.createComment('');
+  return h('button', { class: 'btn', style: 'margin-top:14px', text: 'Next task · ' + c.label + ' (' + c.open.length + ')', onclick: () => { S.nextCat = c.id; nav('next'); } });
+}
+// a task shows as a headline plus smaller instruction lines. Steps carry their own; other items are split from their label
+// sign in with the staff account, inside the app (the same account and cookie as the CEO panel)
+function signInCard() {
+  const u = h('input', { type: 'text', id: 'siuser', placeholder: 'Username', autocomplete: 'username', autocapitalize: 'none' });
+  const pw = h('input', { type: 'password', id: 'sipass', placeholder: 'Password', autocomplete: 'current-password' });
+  const msg = h('p', { class: 'note', style: 'min-height:20px', text: '' });
+  const go = async () => {
+    msg.textContent = 'Signing in…';
+    try {
+      const r = await fetch('/api/staff/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: u.value, password: pw.value }) });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); msg.textContent = j.error || 'Could not sign in.'; return; }
+      S.feedAuth = undefined; await loadCeoFeed(); if (S.feedAuth === false) msg.textContent = 'This account is not an administrator.'; else render();
+    } catch (e) { msg.textContent = 'No connection. Try again.'; }
+  };
+  pw.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+  return h('div', { class: 'hero' }, h('div', { class: 'eyebrow', text: 'CEO' }), h('h1', { text: 'Sign in' }), h('p', { class: 'sub', text: 'Use your administrator account.' }),
+    h('div', { style: 'width:min(320px,88%);display:flex;flex-direction:column;gap:10px;margin-top:10px' }, u, pw, h('button', { class: 'awake', style: 'margin-top:8px;min-height:64px;font-size:20px', text: 'Sign in', onclick: go }), msg));
+}
+// LIFE OS: a day has a stopping point. A few tasks, then "enough". Part of the day stays free on purpose.
+function focusQuota() { const t = S.settings.ui.today; return Math.max(1, Number(S.settings.focus) || 3) + (t && t.iso === S.iso ? (t.extra || 0) : 0); }
+function doneToday() { const t = S.settings.ui.today; return t && t.iso === S.iso ? (t.n || 0) : 0; }
+function bumpToday(d, extra) {
+  let t = S.settings.ui.today; if (!t || t.iso !== S.iso) t = S.settings.ui.today = { iso: S.iso, n: 0, extra: 0 };
+  if (extra) t.extra = (t.extra || 0) + 1; else t.n = Math.max(0, (t.n || 0) + d);
+  saveSettingsSoon();
+}
+function taskParts(t) {
+  const r = taskParts0(t); r.lines = r.lines.map(x => x.replace(/[()]/g, '').trim()).filter(Boolean); return r;
+}
+function taskParts0(t) {
+  if (t.ref.title) return { title: t.ref.title, lines: t.ref.lines || [] };
+  const label = String(t.label || '');
+  const m = label.match(/^([^:]{3,40}):\s*(.+)$/);
+  const clip = x => x.length > 70 ? x.slice(0, x.lastIndexOf(' ', 66)) + '…' : x;
+  if (m) {
+    const tail = m[2], cut = tail.search(/ \(|\. |; |, /), first = cut > 0 ? tail.slice(0, cut) : tail;
+    const rest = cut > 0 ? tail.slice(cut).replace(/^[ (.,;]+/, '').replace(/\)\s*$/, '') : '';
+    return { title: clip(m[1] + ': ' + first), lines: rest ? rest.split(/[.;] /).map(x => x.replace(/[.]$/, '')).filter(Boolean) : [] };
+  }
+  const cut = label.search(/ \(|\. |; /);
+  if (label.length > 70 && cut > 10) return { title: clip(label.slice(0, cut)), lines: label.slice(cut).replace(/^[ (.;]+/, '').replace(/\)\s*$/, '').split(/[.;] /).filter(Boolean) };
+  return { title: clip(label), lines: label.length > 70 ? [label] : [] };
+}
+function caseLink(label) {
+  if (!/^Stop/.test(label)) return '';
+  const rules = [[/doctor|endocrin|cemdoe|diabetes/i, 'doctor'], [/hospital|clinic|corazones/i, 'hospital'], [/school|colegio/i, 'school'], [/company|coworking|corporate|solazar|spaces/i, 'office'],
+    [/church|dorcas/i, 'church'], [/restaurant|colmado|canasta|vita/i, 'restaurant'], [/gym/i, 'gym'], [/ally/i, 'ally']];
+  const r = rules.find(x => x[0].test(label)); return r ? '/ceo/kit/entrenamiento_ciclo1.html#' + r[1] + '-say' : '';
+}
+function taskSpeech(parts, cat, idx) { return parts.title + '. ' + parts.lines.join('. ') + '.'; }
+function copyAnswers(cats) {
+  const lines = [];
+  cats.forEach(c => { c.all.forEach(x => { if (x.ref.answer) lines.push(c.label + ' · ' + x.label + '\n  → ' + x.ref.answer); }); });
+  const text = lines.length ? lines.join('\n') : 'No answers yet.';
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => toast('Copied ' + lines.length + ' answer(s)'), () => toast('Could not copy'));
+  else toast('Copy is not available here');
+}
+function renderNext() {
+  const app = page('next', true), pl = S.status && S.status.plan, cats = planCats();
+  if (S.feedAuth === false && !pl) { app.append(signInCard()); return; }
+  if (!pl || !pl.sprint) { app.append(h('div', { class: 'hero' }, h('h1', { text: 'Nothing planned' }), h('p', { class: 'sub', text: 'No active plan for today.' }))); return; }
+  if (E.isSabbath(Date.now())) { app.append(h('div', { class: 'hero' }, h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: 'Sabbath rest' }), h('p', { class: 'sub', text: 'No tasks until sunset on Saturday. Worship, family and rest come first.' }))); return; }
+  const withOpen = cats.filter(c => c.open.length), nums = (pl.goals || []);
+  const doneAll = cats.reduce((a, c) => a.concat(c.done.map(x => ({ x, c }))), []);
+  if (S.nextCat !== 'num' && S.nextCat !== 'done' && !withOpen.some(c => c.id === S.nextCat)) S.nextCat = withOpen.length ? withOpen[0].id : (nums.length ? 'num' : (doneAll.length ? 'done' : null));
+  const chips = h('div', { class: 'nav' });
+  withOpen.forEach(c => chips.append(h('button', { class: c.id === S.nextCat ? 'on' : '', text: c.label + ' · ' + c.open.length, onclick: () => { S.nextCat = c.id; render(); } })));
+  if (nums.length) chips.append(h('button', { class: S.nextCat === 'num' ? 'on' : '', text: 'Numbers', onclick: () => { S.nextCat = 'num'; render(); } }));
+  if (doneAll.length) chips.append(h('button', { class: S.nextCat === 'done' ? 'on' : '', text: 'Done · ' + doneAll.length, onclick: () => { S.nextCat = 'done'; render(); } }));
+  app.append(chips);
+  if (S.nextCat === 'done') {
+    app.append(h('p', { class: 'note', style: 'margin:14px 0 4px', text: 'Finished tasks. Reopen one to bring it back to its category.' }));
+    const lst = h('div', { class: 'menu' }); app.append(lst);
+    doneAll.forEach(o => lst.append(h('div', { class: 'sec', style: 'padding:12px 16px' }, h('div', { class: 'note', style: 'margin:0 0 4px', text: o.c.label }), h('div', { text: o.x.label }), o.x.ref.answer ? h('div', { class: 'note', style: 'color:var(--accent)', text: 'Your answer: ' + o.x.ref.answer }) : null,
+      h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'btn small', text: 'Reopen', onclick: () => { S.nextCat = o.c.id; planSet(o.x.sprint, o.x.k, o.x.ref, false); } }), o.x.link ? h('a', { class: 'link', style: 'margin:0', href: o.x.link, target: '_blank', rel: 'noopener', text: 'Open it' }) : null))));
+    app.append(h('div', { class: 'row', style: 'justify-content:center' }, h('button', { class: 'btn small', text: 'Copy all my answers', onclick: () => copyAnswers(cats) })));
+    return;
+  }
+  const hero = h('div', { class: 'hero' }); app.append(hero);
+  (pl.alerts || []).slice(0, 1).forEach(a => hero.append(h('p', { class: 'note', style: 'color:var(--warn);max-width:34ch;margin:0 0 8px', text: 'Important (' + a.area + '): ' + String(a.text).slice(0, 110) })));
+  if (S.nextCat === 'num') {
+    S.numIdx = (S.numIdx || 0) % nums.length; const g = nums[S.numIdx], sid = pl.sprint.id;
+    hero.append(h('div', { class: 'eyebrow', text: 'Numbers · ' + (S.numIdx + 1) + ' of ' + nums.length }), h('h1', { style: 'font-size:30px', text: g.label }),
+      h('p', { class: 'sub', text: g.value + ' of ' + g.target + ' ' + g.unit }),
+      h('button', { class: 'awake', text: '+1', onclick: () => ceoPost('/api/ceo/plan/count', { sprint: sid, key: g.id, delta: 1 }).then(r => { g.value = r.value; S.planSig = planSig(S.status.plan); render(); }).catch(e => toast('Could not save: ' + e.message)) }),
+      h('div', { class: 'fsub' }, h('button', { class: 'ghost', text: 'Minus one', onclick: () => ceoPost('/api/ceo/plan/count', { sprint: sid, key: g.id, delta: -1 }).then(r => { g.value = r.value; S.planSig = planSig(S.status.plan); render(); }).catch(e => toast('Could not save: ' + e.message)) }),
+        ...(nums.length > 1 ? [h('button', { class: 'ghost', text: 'Next number', onclick: () => { S.numIdx++; render(); } })] : [])));
+    return;
+  }
+  const cat = cats.find(c => c.id === S.nextCat);
+  if (!cat) { hero.append(h('div', { class: 'eyebrow', text: pl.sprint.name }), h('h1', { text: 'All clear' }), h('p', { class: 'sub', text: 'Nothing open right now. New tasks appear here as they come up.' })); return; }
+  if (doneToday() >= focusQuota()) {
+    hero.append(h('div', { class: 'eyebrow', text: 'Today' }), h('h1', { text: "That's enough for today" }), h('p', { class: 'sub', text: doneToday() + ' done. The rest of the day is yours on purpose.' }),
+      h('button', { class: 'awake', style: 'min-width:min(260px,80%);min-height:64px;font-size:19px', text: 'Do one more', onclick: () => { bumpToday(0, true); render(); } }));
+    S.taskCtl = null; return;
+  }
+  hero.remove();                                     // the task screen uses the same layout as a morning step
+  S.nextIdx = S.nextIdx || {};
+  const idx = Math.max(0, Math.min(cat.open.length - 1, S.nextIdx[cat.id] || 0)); S.nextIdx[cat.id] = idx;
+  const t = cat.open[idx], skipped = (S.settings.ui.skip || {})[t.k], parts = taskParts(t);
+  const go = d => { S.nextIdx[cat.id] = (idx + d + cat.open.length) % cat.open.length; render(); };
+  const dots = h('div', { class: 'fdots' });
+  cat.open.slice(0, 16).forEach((x, i) => dots.append(h('span', { class: 'dot' + (i === idx ? ' cur' : '') })));
+  app.append(dots, h('p', { class: 'note', style: 'text-align:center;margin:0 0 6px', text: 'Today: ' + doneToday() + ' of ' + focusQuota() }));
+  // the answer goes to the CEO as you type (saved after a short pause); empty text clears it
+  const box = h('textarea', { rows: '2', id: 'taskans', placeholder: 'Your answer or note: a number, a name, anything for this task', 'aria-label': 'Answer for this task' });
+  box.value = t.ref.answer || '';
+  const saved = h('div', { class: 'note', style: 'min-height:20px;margin:2px 0 0', text: t.ref.answer ? 'Saved' : '' });
+  let timer = null;
+  const saveNow = () => {
+    clearTimeout(timer); const text = box.value;
+    if (text === (t.ref.answer || '')) return;
+    saved.textContent = 'Saving…';
+    ceoPost('/api/ceo/plan/answer', { sprint: t.sprint, key: t.k, text }).then(r => { t.ref.answer = r.answer; S.planSig = planSig(S.status.plan); saved.textContent = r.answer ? 'Saved. It goes to your CEO.' : 'Cleared'; }).catch(e => { saved.textContent = 'Not saved: ' + e.message; });
+  };
+  box.addEventListener('input', () => { clearTimeout(timer); saved.textContent = ''; timer = setTimeout(saveNow, 800); });
+  box.addEventListener('blur', saveNow);
+  const doDone = () => { saveNow(); Voice.stopSpeech(); bumpToday(1); S.lastDone = { sprint: t.sprint, k: t.k, ref: t.ref, label: parts.title, cat: cat.id }; planSet(t.sprint, t.k, t.ref, true); };
+  const doSkip = () => { if (cat.open.length < 2) { toast('This is the last one here.'); return; } saveNow(); Voice.stopSpeech(); (S.settings.ui.skip = S.settings.ui.skip || {})[t.k] = Date.now(); const sn = (S.settings.ui.skipN = S.settings.ui.skipN || {}); sn[t.k] = (sn[t.k] || 0) + 1; saveSettingsSoon(); render(); };
+  const skipN = (S.settings.ui.skipN || {})[t.k] || 0;
+  const doDrop = () => { if (!confirm('Drop this task? It moves to Done as dropped.')) return; Voice.stopSpeech(); const finish = () => { bumpToday(1); S.lastDone = { sprint: t.sprint, k: t.k, ref: t.ref, label: parts.title, cat: cat.id }; planSet(t.sprint, t.k, t.ref, true); }; if (t.ref.answer) finish(); else ceoPost('/api/ceo/plan/answer', { sprint: t.sprint, key: t.k, text: 'Dropped' }).then(r => { t.ref.answer = r.answer; finish(); }).catch(finish); };
+  const doMove = d => { if (cat.open.length < 2) return; saveNow(); Voice.stopSpeech(); go(d); };
+  const doRead = () => { if (!S.settings.voice) { S.settings.voice = true; saveSettings(); renderVoice(); } unlockAudio(); say(taskSpeech(parts, cat, idx)); };
+  S.taskCtl = { done: doDone, skip: doSkip, prev: () => doMove(-1), next: () => doMove(1), read: doRead };
+  const body = h('div', { class: 'fbody' });
+  (pl.alerts || []).slice(0, 1).forEach(al => body.append(h('p', { class: 'note', style: 'color:var(--warn);margin:0 0 8px;font-size:13px', text: 'Important · ' + al.area + ': ' + String(al.text).slice(0, 48) + '…' })));
+  body.style.paddingBottom = '150px';                 // room so the answer box is never hidden behind the buttons
+  body.append(h('div', { class: 'group', text: cat.label + ' · ' + (idx + 1) + ' of ' + cat.open.length + (t.ref.min ? ' · about ' + t.ref.min + ' min' : '') }), h('h1', { class: 'title', text: parts.title }));
+  if (parts.lines.length) body.append(h('div', { class: 'lines' }, parts.lines.map(x => h('p', { text: x }))));
+  if (t.ref.why) body.append(h('p', { class: 'note', style: 'margin:8px 0', text: 'Why: ' + t.ref.why }));
+  if (skipN >= 2) body.append(h('p', { class: 'note', style: 'color:var(--warn)', text: 'You skipped this twice. Start with the small version, move it to another day, or drop it.' }));
+  else if (skipped) body.append(h('p', { class: 'note', text: 'Skipped earlier. Here again.' }));
+  S.tiny = S.tiny || {};
+  if (t.ref.tiny && (S.tiny[t.k] || skipN >= 2)) body.append(h('p', { class: 'note', style: 'color:var(--accent)', text: 'Start with just this: ' + t.ref.tiny }));
+  const links = [];
+  if (t.link) links.push(h('a', { class: 'link', href: t.link, target: '_blank', rel: 'noopener', text: 'Open it' }));
+  const cl = caseLink(t.label); if (cl) links.push(h('a', { class: 'link', href: cl, target: '_blank', rel: 'noopener', text: 'Open the case' }));
+  if (links.length) body.append(h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 4px' }, links));
+  body.append(h('label', { for: 'taskans', text: 'Your answer' }), withMic(box, 'taskans', 'Tap to speak your answer'), saved);
+  const nav3 = h('div', { class: 'fnav' },
+    h('button', { class: 'fside', text: '‹ Previous', disabled: cat.open.length < 2, onclick: doMove.bind(null, -1) }),
+    h('button', { class: 'fmain', text: 'Done', onclick: doDone }),
+    h('button', { class: 'fside', text: 'Next ›', disabled: cat.open.length < 2, onclick: doMove.bind(null, 1) }));
+  const sub = h('div', { class: 'fsub' }, skipN >= 2 ? h('button', { class: 'ghost', text: 'Drop it', onclick: doDrop }) : h('button', { class: 'ghost', text: 'Skip for now', onclick: doSkip }), h('button', { class: 'ghost', text: 'Read again', onclick: doRead }));
+  if (t.ref.tiny && !S.tiny[t.k] && skipN < 2) sub.append(h('button', { class: 'ghost', text: 'Start small', onclick: () => { S.tiny[t.k] = true; render(); } }));
+  if (S.lastDone) sub.append(h('button', { class: 'ghost', text: 'Undo: ' + S.lastDone.label.slice(0, 24), onclick: () => { const l = S.lastDone; S.lastDone = null; S.nextCat = l.cat; bumpToday(-1); planSet(l.sprint, l.k, l.ref, false); } }));
+  app.append(h('div', { class: 'fstage' }, body, h('div', { class: 'factions' }, nav3, sub)));
+  // like a morning step: read the new task aloud when the voice is on
+  if (S.settings.voice && S.spoken !== t.k) { S.spoken = t.k; say(taskSpeech(parts, cat, idx)); }
+}
+function planSection() {
+  const pl = S.status && S.status.plan;
+  if (!pl) return section('m_ceo', 'Plan from your CEO', S.feedAuth === false ? 'sign in at the CEO first' : 'loading…', () => [
+    h('p', { text: S.feedAuth === false ? 'Open the CEO panel, sign in as ADMIN, then come back here.' : 'Waiting for the plan.' }), h('a', { class: 'link', href: '/ceo', text: 'Open the CEO panel' })], true);
+  if (!pl.sprint) return section('m_ceo', 'Plan from your CEO', 'nothing planned right now', () => [h('p', { text: 'No active plan for today. Only the sprints you list in the CEO feed show here.' }), h('a', { class: 'link', href: '/ceo', text: 'Open the CEO panel' })], false);
+  const n = openCount(), first = planCats().find(c => c.open.length);
+  return section('m_ceo', 'Plan from your CEO', (n ? n + ' open · next: ' + (first ? first.label : '') : 'all clear') + ' · ' + pl.sprint.name, () => {
+    const out = [];
+    (pl.alerts || []).forEach(a => out.push(h('div', { class: 'prop' }, h('p', { text: 'Important: ' + a.text }), h('p', { class: 'note', text: a.area }))));
+    out.push(mrow(n ? 'Next task' : 'Numbers', n ? 'One at a time' : 'Count your stops and results', () => { S.nextCat = n ? undefined : 'num'; nav('next'); }));
+    const tm = (pl.tomorrow || []).filter(x => x.kind !== 'holiday');
+    if (tm.length) out.push(section('m_ceo_tom', 'Tomorrow', tm.length + ' items', () => tm.map(x => h('div', { class: 'planrow', style: 'cursor:default' }, h('span', { class: 't', text: x.time || '' }), h('div', null, h('div', { text: x.label })))), false));
+    if ((pl.upcoming || []).length) out.push(section('m_ceo_up', 'Coming up', 'the next days', () => pl.upcoming.map(d => h('div', null, h('p', { class: 'group', text: d.weekday + ' ' + d.date.slice(5) }), d.items.map(x => h('p', { class: 'note', text: (x.time ? x.time + ' · ' : '') + x.label })))), false));
+    const L = pl.links || [], lk = [['field_log', 'Open the field log'], ['presentation', 'Open the presentation'], ['printables', 'Open the printables'], ['training', 'Open the field training']].filter(p => L[p[0]]);
+    lk.forEach(p => out.push(h('a', { class: 'link', href: L[p[0]], text: p[1] })));
+    out.push(h('a', { class: 'link', href: L.plan || '/ceo', text: 'Open the full CEO plan' }));
+    return out;
+  }, false);
 }
 function weekStrip() {
   const mon = E.weekMonday(S.iso), row = h('div', { class: 'week' });
@@ -1595,6 +1928,16 @@ function renderSettings() {
   const num = (key, min, max, step) => { const i = h('input', { type: 'number', min, max, step: step || 1 }); i.value = s[key]; i.addEventListener('change', () => { const v = Number(i.value); if (!isNaN(v) && v >= min && v <= max) { s[key] = v; if (key === 'walkMin') s.walkConfirmed = true; saveSettings(); if (S.flow.st.status === 'idle') setupDay(); } }); return i; };
   const sel = (key, opts) => { const i = h('select'); opts.forEach(o => i.append(h('option', { value: o[0], text: o[1] }))); i.value = s[key]; i.addEventListener('change', () => { s[key] = i.value; saveSettings(); if (S.flow.st.status === 'idle') setupDay(); }); return i; };
   const tog = (key, label) => h('button', { class: 'btn' + (s[key] ? ' sel' : ''), style: s[key] ? 'background:var(--accent);color:var(--accent-ink)' : '', text: label + ': ' + (s[key] ? 'on' : 'off'), onclick: () => { s[key] = !s[key]; saveSettings(); if (S.flow.st.status === 'idle') setupDay(); render(); } });
+  if (window.__LIFEOS_FEED) {
+    app.append(section('set_voice', 'Voice', null, () => [h('div', { class: 'row' }, tog('voice', 'Speak aloud')),
+      field('Speaking speed', sel('rate', [['0.8', 'Slower'], ['1', 'Normal'], ['1.2', 'Faster']])),
+      field('Listening language (commands work in English and Spanish)', sel('listenLang', [['en-US', 'English'], ['es-DO', 'Español (RD)']])),
+      field('Name I answer to', (() => { const i = h('input', { type: 'text', placeholder: 'CEO' }); i.value = s.botName || ''; i.addEventListener('change', () => { s.botName = i.value.trim().slice(0, 20); saveSettings(); }); return i; })()),
+      h('p', { class: 'note', text: 'Say: done, next, previous, skip, pause, read again, or "answer" and then your answer. After a pause, say my name or "activate".' })], true));
+    app.append(section('set_focus', 'Daily focus', null, () => [field('Tasks to finish per day before I say it is enough', num('focus', 1, 8)),
+      h('p', { class: 'note', text: 'Part of the day stays free on purpose. You can always ask for one more.' })], true));
+    return;
+  }
   app.append(section('set_day', 'Your day', null, () => [
     field('Walk to work, in minutes (measure it once and set it)', num('walkMin', 5, 120)),
     field('Work starts (Mon to Fri)', (() => { const i = h('input', { type: 'text', placeholder: '08:30' }); i.value = s.workStart; i.addEventListener('change', () => { if (/^\d{1,2}:\d{2}$/.test(i.value)) { s.workStart = i.value.padStart(5, '0'); saveSettings(); if (S.flow.st.status === 'idle') setupDay(); } }); return i; })()),
@@ -1615,7 +1958,8 @@ function renderSettings() {
       rcard.push(h('p', { text: 'ON. The movement step stays gentle and capped at a small size until you turn this off.' }));
       const box = h('div', { class: 'hide', id: 'rconfirm' }, h('p', { text: 'Turn this off only when you are ready for bigger movement.' }), h('button', { class: 'btn danger', text: 'Yes, turn off.', onclick: () => { s.restricted = false; saveSettings(); if (S.flow.st.status === 'idle') setupDay(); render(); } }));
       rcard.push(h('button', { class: 'btn small', text: 'Change this…', onclick: () => box.classList.toggle('hide') }), box);
-    } else rcard.push(h('p', { text: 'OFF. The movement step now follows the size you choose.' }), h('button', { class: 'btn small', text: 'Turn gentle mode back on', onclick: () => { s.restricted = true; saveSettings(); if (S.flow.st.status === 'idle') setupDay(); render(); } }));
+    } else rcard.push(h('p', { text: 'OFF. The movement step now follows the size you choose. Build up with the habit ladder: it grows only after 5 good days out of 7.' }),
+      h('label', { text: 'A follow-up you want to remember (stays on this phone)' }), (() => { const i = h('input', { type: 'text', placeholder: 'e.g. a check-up to book' }); i.value = s.followUp || ''; i.addEventListener('change', () => { s.followUp = i.value.trim().slice(0, 80); saveSettings(); }); return i; })(), h('button', { class: 'btn small', text: 'Turn gentle mode back on', onclick: () => { s.restricted = true; saveSettings(); if (S.flow.st.status === 'idle') setupDay(); render(); } }));
     return rcard; }, false));
   app.append(section('set_backup', 'Backup and move to another device', 'Copy everything out, paste it in anywhere', () => {
     const out = h('pre', { class: 'out hide' }), box = h('textarea', { placeholder: 'Paste a backup here to restore it' }), msg = h('p', { class: 'note' });
@@ -1630,17 +1974,28 @@ function renderSettings() {
 
 function renderVoice() {
   const host = $('#vhost'); if (!host) return; host.textContent = '';
-  const kind = Voice.listenKind(), speakOK = !!(Voice.tts || Voice.synth);
-  const st = Voice.listening ? 'Listening… say next, more time or stay' : (kind === 'dict' ? 'Tap the mic, then say next, more time or stay' : kind === 'native' ? 'Tap the mic to listen hands-free' : 'Voice input unavailable here; buttons work the same');
-  const mic = h('button', { class: 'btn mic' + (Voice.listening ? ' on' : ''), text: Voice.listening ? 'Stop' : 'Mic', onclick: () => Voice.toggle(), disabled: kind === 'none' });
+  const kind = Voice.listenKind(), speakOK = !!(Voice.tts || Voice.synth || window.__LIFEOS_FEED);
+  const onTask = S.view === 'next', live = Voice.listening || Voice.wantRec || Voice.wantNative;
+  let st;
+  if (onTask) st = Voice.paused ? 'Paused. Say "' + botName() + '" or "activate"' : live ? 'Listening… say done, next, previous, skip, pause, read again' : 'Voice mode: it reads each task and listens for your answer';
+  else st = Voice.listening ? 'Listening… say next, more time or stay' : (kind === 'dict' ? 'Tap the mic, then say next, more time or stay' : kind === 'none' ? 'Voice input unavailable here; buttons work the same' : 'Tap the mic to listen hands-free');
+  const mic = h('button', { class: 'btn mic' + (live ? ' on' : ''), text: onTask ? (live ? 'Voice mode: on' : 'Voice mode') : (Voice.listening ? 'Stop' : 'Mic'), onclick: () => {
+    if (onTask && !live) { unlockAudio(); S.settings.voice = true; saveSettings(); Voice.paused = false; S.spoken = null; Voice.toggle(); if (S.taskCtl) setTimeout(() => S.taskCtl.read(), 50); }
+    else Voice.toggle();
+  }, disabled: kind === 'none' });
   const spk = h('button', { class: 'btn', text: S.settings.voice ? 'Voice on' : 'Voice off', onclick: () => { S.settings.voice = !S.settings.voice; if (!S.settings.voice) Voice.stopSpeech(); saveSettings(); renderVoice(); } });
-  host.append(h('div', { class: 'vbar' }, h('div', { class: 'in' }, spk, mic, h('div', { class: 'st', text: (speakOK ? '' : 'No speech output. ') + st + (Voice.heard ? ' · heard: ' + Voice.heard : '') }))));
+  const kids = [spk, mic];
+  if (onTask) kids.push(h('button', { class: 'btn', text: 'Name: ' + botName(), onclick: () => { const v = prompt('What should I answer to? Say this name to wake me after a pause.', botName()); if (v && v.trim()) { S.settings.botName = v.trim().slice(0, 20); saveSettings(); renderVoice(); } } }));
+  kids.push(h('div', { class: 'st', text: (speakOK ? '' : 'No speech output. ') + st + (Voice.heard ? ' · heard: ' + Voice.heard : '') }));
+  host.append(h('div', { class: 'vbar' }, h('div', { class: 'in' + (onTask ? ' wrap' : '') }, ...kids)));
 }
 function render() {
   if (!S.ready) return;
-  const views = { home: renderHome, menu: renderMenu, eveplan: renderEvePlan, routine: renderRoutine, close: renderClose, recipe: renderRecipe, flow: S.flow.st.status === 'running' ? renderFlow : renderHome, done: renderDone, settings: renderSettings, checkin: renderCheckin, review: renderReview, habits: renderHabits, pulse: renderPulse, history: renderHistory, day: renderDay, reader: renderReader };
+  const views = { next: renderNext, home: renderHome, menu: renderMenu, eveplan: renderEvePlan, routine: renderRoutine, close: renderClose, recipe: renderRecipe, flow: S.flow.st.status === 'running' ? renderFlow : renderHome, done: renderDone, settings: renderSettings, checkin: renderCheckin, review: renderReview, habits: renderHabits, pulse: renderPulse, history: renderHistory, day: renderDay, reader: renderReader };
+  if (window.__LIFEOS_FEED && S.view === 'home') S.view = 'next';          // the CEO app opens on the task, not on a morning greeting
   (views[S.view] || renderHome)();
-  const vh = $('#vhost'); if (vh) vh.style.display = (S.view === 'flow' && S.flow.st.status === 'running') ? '' : 'none';   // the voice bar belongs to the running flow only
+  const vh = $('#vhost'); if (vh) vh.style.display = ((S.view === 'flow' && S.flow.st.status === 'running') || (S.view === 'next' && S.nextCat !== 'num' && S.nextCat !== 'done')) ? '' : 'none';   // the voice bar belongs to the running flow only
+  renderVoice();
   updateLive();
 }
 
@@ -1677,7 +2032,17 @@ function tickNow() {
 }
 
 // ---------- start ----------
+async function loadCeoFeed() {                    // the copy served by the CEO panel: the plan and grave alerts, refreshed every 2 minutes
+  try {
+    const r = await fetch(window.__LIFEOS_FEED, { credentials: 'same-origin', cache: 'no-store' });
+    if (r.status === 401) { if (S.feedAuth !== false) { S.feedAuth = false; if (S.ready && (S.view === 'menu' || S.view === 'next')) render(); } return; }
+    if (!r.ok) return; const j = await r.json(); if (!j || !j.ok) return;
+    S.feedAuth = true; const sig = planSig(j.plan), changed = sig !== S.planSig; S.status = j; S.planSig = sig;
+    if (S.ready && changed) { if (S.flow.st.status === 'idle') setupDay(); if ((S.view === 'menu' || S.view === 'home' || S.view === 'next') && !(document.activeElement && /TEXTAREA|INPUT/.test(document.activeElement.tagName))) render(); }
+  } catch (e) { /* offline is fine */ }
+}
 async function loadFeed() {                       // a hosted copy can refresh its own data; the Claude page gets it from each republish
+  if (window.__LIFEOS_FEED) { await loadCeoFeed(); setInterval(loadCeoFeed, 120000); return; }
   if (window.claude || !/^https?:$/.test(location.protocol)) return;
   try { const r = await fetch('status.json?t=' + Date.now(), { cache: 'no-store' }); if (!r.ok) return; const j = await r.json(); if (j && j.generatedAt && (!S.status || j.generatedAt > S.status.generatedAt)) { S.status = j; if (S.ready && S.flow.st.status === 'idle') { setupDay(); render(); } } } catch (e) { /* offline is fine */ }
 }
@@ -1687,6 +2052,8 @@ async function boot() {
   await Store.init();
   const saved = await Store.load('settings');
   S.settings = Object.assign({}, E.DEFAULTS, saved || {}); normaliseSettings();
+  // 9 Dec 2026, on Sam's own order: his doctor cleared him to resume lifting and exercise. Done once; the ladder (2, 5, 10, 20 min) takes over from here.
+  if (!window.__LIFEOS_FEED && !S.settings.clearedDec9) { S.settings.restricted = false; S.settings.clearedDec9 = true; saveSettings(); }
   const today = todayIso();
   for (let i = 0; i < 40; i++) { const iso = E.addDays(today, -i); const r = await Store.load('d-' + iso); if (r) S.hist[iso] = r; }
   setupDay();
