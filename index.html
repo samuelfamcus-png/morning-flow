@@ -560,6 +560,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
       // The day goes on after the morning, in the same flow: the commute reading (the book reads itself), then the work brief, the plan from the CEO
       // one item at a time, the work habits on their own ladder, and the two-minute close. Nothing here is built unless the CEO plan is present.
       const ch = ctx.chain, w = ch.work || {}, half = h => rescue[h] ? 0.5 : 1;
+      if (ch.commute) day.steps.push({ id: 'onway', group: 'Commute', title: 'On your way', kind: 'timer', min: 5, lines: ['Walk out, earbuds in. Your reading starts by itself in five minutes.'], speak: 'On your way. Your reading starts in five minutes.' });
       if (ch.commute) day.steps.push({ id: 'commute_read', group: 'Commute', title: 'Read: ' + ch.commute.title, kind: 'read', min: ch.commute.mins || 15, book: true, slot: 'commute',
         lines: ['Your book reads to you by itself, from where you stopped, and moves on when it ends. Say stay to cancel.'], speak: 'Commute reading.' });
       if (w.brief && w.brief.length) day.steps.push({ id: 'w_brief', group: 'Work', title: 'Your work brief', kind: 'read', min: 2, lines: w.brief, speak: 'Work brief. Say next when you are ready.' });
@@ -872,10 +873,9 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
     return [
       { id: 'carry', title: 'Put tomorrow on the list', group: 'Before bed', min: 3, lines: ['Anything you are holding in your head for tomorrow goes on the list now, so you do not have to carry it to bed.'], capture: { key: 'bedcarry', label: 'For tomorrow (optional)' } },
       { id: 'prep', title: 'Prepare tomorrow', group: 'Before bed', min: 5, lines: ['Clothes, bag and materials you need tomorrow, ready by the door.'] },
-      { id: 'close', title: 'Close the day', group: 'Before bed', min: 1, close: true, lines: ['One minute, before screens go off at ' + clock(cutoff) + '. You can skip it.'] },
-      { id: 'hygiene', title: 'Hygiene', group: 'Screen-free', min: 10, lines: ['Wash, brush, whatever closes your day. Phone away from your hands.'] },
-      { id: 'pray', title: 'Quiet and prayer', group: 'Screen-free', min: 3, lines: ['A few quiet minutes. Give thanks for one thing if you like.'] },
-      { id: 'device', title: 'Put the device away', group: 'Screen-free', min: 1, lines: ['Lights out at ' + clock(lights) + '. See you in the morning.'] },
+      { id: 'hygiene', title: 'Hygiene', group: 'Screen-free', min: 10, lines: ['Wash, brush, whatever closes your day.'] },
+      { id: 'pray', title: 'Quiet, prayer and meditation', group: 'Screen-free', min: 5, lines: ['A few quiet minutes. Meditate, pray, give thanks for one thing. Let the day settle.'] },
+      { id: 'close', title: 'Close the day', group: 'Last thing', min: 1, close: true, lines: ['The last thing you do, before screens go off at ' + clock(cutoff) + '. You can skip it.', 'Then the device goes away. Lights out at ' + clock(lights) + '. See you in the morning.'] },
     ];
   }
   // Only what was recorded, or what you confirmed. It never invents a visit, a meal, a feeling or a success.
@@ -909,7 +909,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
   const wdOf = iso => parseIso(iso).getDay();
 
   const DEFAULTS = {
-    startMin: 15,                 // first session length (Sam, 10 Dec 2026)
+    startMin: 20,                 // the commute session: 20 minutes (Sam, 10 Dec 2026, evening; it was 15)
     capMin: 30,                   // ceiling until Sam raises it
     minDay: 5,                    // "never miss twice": the smallest version of a session
     floorMin: 10,                 // a shrink never goes below this
@@ -919,7 +919,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
     // Three moments a day (Sam, 10 Dec 2026): a small one in the morning, the main one on the commute, a long optional one at night
     // (after exercise or to unwind). ANY ONE done makes the day good; skipping one and doing another is fine.
     morningPct: 25,               // morning = this % of the commute length (15 min -> 4, 20 -> 5), never under morningMin
-    morningMin: 3,
+    morningMin: 5,                // the morning moment is 5 minutes (a quarter of the 20-minute commute)
     nightMin: 60,                 // the night session is long and optional
     ttsWpm: 155,                  // words per minute of the phone's voice at 1x
     slotMode: { morning: 'audio', commute: 'audio', night: 'audio' },     // default way to take each moment: read | voice | audio
@@ -1850,12 +1850,13 @@ function planDoneFromFlow(step) {
   if (it && !it.ref.done) planSet(p.sprint, p.key, it.ref, true);
   if (p.closes) { const ev = planCats().reduce((a, c) => a || c.all.find(x => x.k === p.closes), null); if (ev && !ev.ref.done) planSet(p.sprint, p.closes, ev.ref, true); }
 }
-function startBookStep(step) {
+function startBookStep(step, from) {
   const rd = RD(), b = rd.activeId && rd.books[rd.activeId]; if (!b || b.status === 'done' || window.__LIFEOS_NOBOOKAUTO) return false;
   const cfg = rcfg(), au = !!(b.audio && b.audio.durs && b.audio.durs.length);
-  S.view = 'flow'; persist(S.iso);
+  if (from !== 'routine') S.view = 'flow';
+  persist(S.iso);
   const slot = step.slot || 'morning';
-  nav('reading', { sub: 'session', id: b.id, slot, mode: R.effectiveMode(cfg.slotMode[slot], { audio: au ? { total: 1 } : null }), from: 'flow' });
+  nav('reading', { sub: 'session', id: b.id, slot, mode: R.effectiveMode(cfg.slotMode[slot], { audio: au ? { total: 1 } : null }), from: from || 'flow' });
   return true;
 }
 let wakeLock = null;
@@ -2539,7 +2540,7 @@ function renderEvePlan() {
   inpTr.addEventListener('change', () => { const v = Math.max(0, Math.min(180, parseInt(inpTr.value, 10) || 0)); ev.travelMin = v; persist(); render(); });
   app.append(h('div', { class: 'card' }, h('h3', { text: 'Tonight' }), h('label', { text: 'Work ends (24-hour time)' }), inpEnd, h('label', { text: 'Travel home (minutes)' }), inpTr,
     plan.tentative.map(t => h('p', { class: 'note', text: t }))));
-  app.append(h('div', { class: 'card' }, h('h3', { text: 'The evening' }), plan.steps.map(s => h('div', { class: 'hrow' }, h('span', { text: E.clock(s.start) + '  ' + s.title }), h('span', { class: 'mute', text: s.min + ' min' })))));
+  app.append(h('div', { class: 'card' }, h('h3', { text: 'The evening' }), routineSteps('after').map(s => h('div', { class: 'hrow' }, h('span', { text: (s.book ? 'With the route  ' : E.clock(s.start) + '  ') + s.title }), h('span', { class: 'mute', text: s.min + ' min' })))));
   if (plan.conflict) app.append(h('div', { class: 'prop down' }, h('p', { text: plan.conflict })));
   app.append(h('div', { class: 'card' }, h('h3', { text: 'One route for tonight' }), h('p', { class: 'note', style: 'margin:0 0 4px', text: 'Pick one. Only one substantial thing fits after work.' }),
     plan.routes.map(r => h('button', { class: 'routeopt' + (plan.route === r.id ? ' sel' : '') + (r.available && r.fits ? '' : ' off'), 'aria-pressed': plan.route === r.id ? 'true' : 'false', onclick: () => { if (r.available && r.fits) { ev.route = r.id; persist(); render(); } else toast(r.message); } },
@@ -2549,7 +2550,20 @@ function renderEvePlan() {
 
 function routineSteps(kind) {
   if (kind === 'bed') return E.bedtimeSteps(S.settings, S.day);
-  const ev = evOf(); return (ev.after && ev.after.planSteps) || afterPlanNow().steps;
+  const ev = evOf(), steps = ((ev.after && ev.after.planSteps) || afterPlanNow().steps).slice();
+  // the night reading (60 minutes by default): while you exercise or walk at the park, after the evening's one route and before the wind-down and closing the day
+  try {
+    const rd = RD(), b = rd.activeId && rd.books[rd.activeId], at = steps.findIndex(x => x.id === 'route');
+    if (b && b.status !== 'done' && at >= 0 && !steps.some(x => x.book)) steps.splice(at + 1, 0, { id: 'night_read', group: 'Night reading', title: 'Read: ' + shortT(b.title), kind: 'read', min: R.slotLength(b, rcfg(), 'night', false), book: true, slot: 'night',
+      lines: ['Earbuds in while you exercise or walk at the park. The book reads to you from where you stopped, and moves on when it ends.'] });
+  } catch (e) { /* no book yet: the evening stays as it was */ }
+  return steps;
+}
+// the night reading finished by itself: mark it and go to the next step of the evening
+function routineBookDone(kind) {
+  const ev = evOf(), run = ev[kind]; if (!run) return;
+  const steps = routineSteps(kind), i = steps.findIndex(x => x.book); if (i < 0) return;
+  run.steps[steps[i].id] = { status: 'done', at: Date.now() }; run.idx = Math.min(steps.length - 1, i + 1); persist(); render();
 }
 function renderRoutine() {
   const kind = S.params.kind === 'bed' ? 'bed' : 'after', ev = evOf(), run = ev[kind] = ev[kind] || { idx: 0, steps: {}, started: Date.now() };
@@ -2562,6 +2576,7 @@ function renderRoutine() {
   body.append(h('div', { class: 'group', text: step.group + (step.start != null ? ' · ' + E.clock(step.start) : '') }), h('h1', { class: 'title', text: step.title }), h('div', { class: 'lines' }, (step.lines || []).map(l => h('p', { text: l }))));
   if (step.min) body.append(h('p', { class: 'note', text: 'About ' + step.min + ' min' }));
   if (step.capture) body.append(captureEditor(step, S.iso));
+  if (step.book) body.append(h('button', { class: 'btn primary', style: 'margin-top:12px', text: 'Start reading', onclick: () => { unlockAudio(); startBookStep(step, 'routine'); } }));
   if (step.close) body.append(h('button', { class: 'btn primary', style: 'margin-top:12px', text: 'Open Close the day', onclick: () => nav('close') }));
   const nav3 = h('div', { class: 'fnav' }, h('button', { class: 'fside', text: '‹ Previous', disabled: idx === 0, onclick: () => go(idx - 1) }),
     h('button', { class: 'fmain', text: idx >= steps.length - 1 ? 'Finish' : 'Done', onclick: () => mark('done') }),
@@ -2609,8 +2624,14 @@ const R = LifeReading;
 TITLES.reading = 'Reading';
 function RD() {
   const sv = S.settings;
-  if (!sv.reading) sv.reading = { v: 1, order: [], activeId: null, books: {}, log: {}, samples: [], cfg: { rule: { kind: 'minutes', value: 1 }, capMin: 30, restDays: [6], startMin: 15 } };
-  return sv.reading;
+  if (!sv.reading) sv.reading = { v: 1, order: [], activeId: null, books: {}, log: {}, samples: [], cfg: { rule: { kind: 'minutes', value: 1 }, capMin: 30, restDays: [6], startMin: 20, v20: true } };
+  const rd = sv.reading;
+  if (!rd.v20) {                                                         // 10 Dec 2026, Sam: morning 5, commute 20, night 60 minutes; books already added move up to it once
+    rd.v20 = true; rd.cfg = Object.assign({}, rd.cfg); rd.cfg.startMin = Math.max(Number(rd.cfg.startMin) || 0, 20);
+    if (!rd.cfg.morningMin || rd.cfg.morningMin < 5) rd.cfg.morningMin = 5;
+    Object.keys(rd.books || {}).forEach(k => { const b = rd.books[k]; if (b && (!b.mins || b.mins < 20)) b.mins = 20; });
+  }
+  return rd;
 }
 const rcfg = () => { const c = RD().cfg || {}, d = R.DEFAULTS; return Object.assign({}, d, c, { slotMode: Object.assign({}, d.slotMode, c.slotMode), intent: Object.assign({}, d.intent, c.intent), reward: Object.assign({}, d.reward, c.reward) }); };
 const SLOT_LABEL = { morning: 'Morning', commute: 'Commute', night: 'Night' };
@@ -3058,7 +3079,8 @@ function renderReadSession(id) {
       const cfgR = rcfg(); let msg = st === 'partial' ? 'Saved. You stopped where you marked.' : 'Done. A vote for: ' + idLine('read') + (cfgR.reward.each ? ' Now: ' + cfgR.reward.each : '');
       if (b.pos >= b.paras) { b.status = 'done'; b.finished = iso; const nx = rd.order.map(x => rd.books[x]).find(x => x && x.status === 'queued'); if (nx) { activateBook(nx.id); msg = 'You finished ' + b.title + '. Next: ' + nx.title + '.' + (cfgR.reward.book ? ' Your reward: ' + cfgR.reward.book : ''); } else msg = 'You finished ' + b.title + '. Add the next book when you are ready.' + (cfgR.reward.book ? ' Your reward: ' + cfgR.reward.book : ''); }
       saveSettings(); readStop(); toast(msg);
-      if (p.from === 'flow') { back(); if (st !== 'partial' && typeof flowNext === 'function') setTimeout(flowNext, 300); } else goTop('reading');   // inside the morning flow, finishing moves straight on to the next step
+      if (p.from === 'flow') { back(); if (st !== 'partial' && typeof flowNext === 'function') setTimeout(flowNext, 300); }
+      else if (p.from === 'routine') { back(); if (st !== 'partial' && typeof routineBookDone === 'function') setTimeout(() => routineBookDone('after'), 300); } else goTop('reading');   // inside the morning flow, finishing moves straight on to the next step
     };
     const stopHere = () => { if (ses.upTo == null || ses.upTo <= ch.from) { toast('Tap the last paragraph you read, then Stop here.'); return; } finish('partial'); };
     bar.append(status);
