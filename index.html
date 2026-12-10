@@ -1307,12 +1307,109 @@ const Store = {
   save(k, v) {
     const json = JSON.parse(JSON.stringify(v));
     try { localStorage.setItem('lifeos:' + k, JSON.stringify(json)); } catch (e) { /* may be unavailable */ }
+    if (window.__LIFEOS_FEED) Sync.touch(k);
     if (!this.db) return Promise.resolve();
     const prev = this.chains[k] || Promise.resolve();
     const next = prev.catch(() => {}).then(() => this.db.doc(this.path(k)).set(json)).catch(e => { S.saveError = (e && e.code) || 'error'; });
     this.chains[k] = next; return next;
   },
 };
+
+// ---------- account: the same data on every device (Life Focus only; server side: SOP-37 §18) ----------
+// Each device keeps its whole copy and works offline. Every saved document carries the time it was last edited; the newest one wins, document by document.
+const Sync = {
+  on: false, email: '', since: 0, last: 0, busy: false, again: false, dirty: new Set(), timer: null, err: '', started: false,
+  load() { try { const j = JSON.parse(localStorage.getItem('lifeos:_sync') || 'null'); if (j && j.email) { this.on = true; this.email = j.email; this.since = j.since || 0; this.last = j.last || 0; } } catch (e) {} },
+  keep() { try { if (this.on) localStorage.setItem('lifeos:_sync', JSON.stringify({ email: this.email, since: this.since, last: this.last })); else localStorage.removeItem('lifeos:_sync'); } catch (e) {} },
+  tsOf(k) { return Number(localStorage.getItem('lifeos:_ts:' + k)) || 0; },
+  setTs(k, t) { try { localStorage.setItem('lifeos:_ts:' + k, String(t)); } catch (e) {} },
+  isDoc(k) { return k === 'settings' || /^d-\d{4}-\d{2}-\d{2}$/.test(k); },
+  keys() { const out = []; try { for (let i = 0; i < localStorage.length; i++) { const key = localStorage.key(i); if (key && key.indexOf('lifeos:') === 0 && this.isDoc(key.slice(7))) out.push(key.slice(7)); } } catch (e) {} return out; },
+  touch(k) { if (!this.isDoc(k)) return; this.setTs(k, Date.now()); if (this.on) { this.dirty.add(k); clearTimeout(this.timer); this.timer = setTimeout(() => this.sync(), 3000); } },
+  async api(method, path, body) {
+    const r = await fetch(path, { method, credentials: 'same-origin', headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+    let j = {}; try { j = await r.json(); } catch (e) {}
+    return { status: r.status, j };
+  },
+  applyRemote(docs, first) {                           // newer than ours → ours is replaced (the first time on a device, the fuller copy is kept and the other is put aside)
+    const changed = [];
+    Object.keys(docs || {}).forEach(k => {
+      const d = docs[k]; if (!this.isDoc(k) || !d) return;
+      try {
+        const had = localStorage.getItem('lifeos:' + k);
+        if (first && had) {
+          if (had.length >= JSON.stringify(d.data).length) { this.setTs(k, Math.max(this.tsOf(k), d.ts) + 1); this.dirty.add(k); return; }
+          if (!localStorage.getItem('lifeos:_pre:' + k)) localStorage.setItem('lifeos:_pre:' + k, had);
+        } else if (had && !(d.ts > this.tsOf(k))) return;
+        localStorage.setItem('lifeos:' + k, JSON.stringify(d.data)); this.setTs(k, d.ts); changed.push(k);
+      } catch (e) { /* storage full: keep what we have */ }
+    });
+    return changed;
+  },
+  async bootPull() {                                   // before the app reads its data; never holds the start for long
+    if (!this.on) return;
+    try {
+      const got = await Promise.race([this.api('GET', '/api/life/sync/pull?since=' + this.since), new Promise(r => setTimeout(() => r(null), 5000))]);
+      if (!got) return;
+      if (got.status === 401) { this.expired(); return; }
+      if (got.j && got.j.ok) { this.applyRemote(got.j.docs, !this.last); this.since = Math.max(this.since, got.j.at || 0); this.keep(); }
+    } catch (e) { /* offline: the device copy is enough */ }
+  },
+  expired() { this.err = 'Signed out on this device. Sign in again to keep syncing.'; this.on = false; this.keep(); if (S.ready) { toast(this.err); if (S.view === 'settings') render(); } },
+  async sync() {
+    if (!this.on) return;
+    if (this.busy) { this.again = true; return; }
+    this.busy = true; this.err = '';
+    try {
+      const pr = await this.api('GET', '/api/life/sync/pull?since=' + this.since);
+      if (pr.status === 401) { this.busy = false; this.expired(); return; }
+      if (!pr.j.ok) throw new Error(pr.j.error || 'sync');
+      const first = !this.last; let changed = this.applyRemote(pr.j.docs, first); this.since = Math.max(this.since, pr.j.at || 0);
+      const pend = new Set(this.dirty); if (!this.since || !this.last) this.keys().forEach(k => pend.add(k));       // the first time on a device: offer everything
+      const send = {}; let size = 0, batch = [];
+      const flush = async () => {
+        if (!Object.keys(send).length) return;
+        const r = await this.api('POST', '/api/life/sync/push', { docs: Object.assign({}, send) });
+        if (r.status === 401) throw Object.assign(new Error('401'), { auth: true });
+        if (!r.j.ok) throw new Error(r.j.error || 'sync');
+        Object.keys(send).forEach(k => this.dirty.delete(k)); Object.keys(send).forEach(k => delete send[k]); size = 0;
+        changed = changed.concat(this.applyRemote(r.j.newer));
+      };
+      for (const k of pend) {
+        let v = null; try { v = JSON.parse(localStorage.getItem('lifeos:' + k) || 'null'); } catch (e) {}
+        if (!v) { this.dirty.delete(k); continue; }
+        const piece = JSON.stringify(v).length; if (size + piece > 1500000) await flush();
+        send[k] = { ts: this.tsOf(k), data: v }; size += piece;
+      }
+      await flush();
+      this.last = Date.now(); this.keep();
+      if (changed.length) applySynced(changed);
+    } catch (e) {
+      if (e && e.auth) { this.busy = false; this.expired(); return; }
+      this.err = 'Could not sync just now. Your data is safe on this device.';
+    }
+    this.busy = false;
+    if (S.ready && S.view === 'settings' && !S.acctTyping) render();
+    if (this.again) { this.again = false; setTimeout(() => this.sync(), 500); }
+  },
+  start() {                                            // after boot: sync now, every minute, and whenever the app comes back to the front
+    if (this.started || !this.on) return; this.started = true;
+    this.sync(); setInterval(() => { if (!document.hidden) this.sync(); }, 60000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) this.sync(); });
+    window.addEventListener('online', () => this.sync());
+  },
+};
+// what arrived from another device, put in front of the person (never in the middle of a running step)
+function applySynced(keys) {
+  const running = S.flow && S.flow.st.status === 'running'; let redo = false;
+  keys.forEach(k => {
+    let v = null; try { v = JSON.parse(localStorage.getItem('lifeos:' + k) || 'null'); } catch (e) {}
+    if (!v) return;
+    if (k === 'settings') { if (running) return; S.settings = Object.assign({}, E.DEFAULTS, v); normaliseSettings(); redo = true; }
+    else { const iso = k.slice(2); if (iso === S.iso && running) return; S.hist[iso] = v; redo = true; }
+  });
+  if (redo && S.ready && !running) { setupDay(); render(); renderVoice(); }
+}
 
 // ---------- app state ----------
 const S = { settings: Object.assign({}, E.DEFAULTS), hist: {}, iso: null, day: null, flow: null, rec: null, view: 'home', params: {}, stack: [], showAll: {}, status: STATUS_EMBEDDED, ready: false, toast: null, behindWarned: false, saveTimers: {}, restartArmed: false };
@@ -1931,7 +2028,7 @@ function renderMenu() {
   app.append(h('div', { class: 'topbar' }, h('button', { class: 'backbtn', text: '✕ Close', onclick: back }), h('div', { class: 'ttl', text: '' }), h('span', { style: 'width:46px;flex:none' })));
   app.append(h('h1', { class: 'menuttl', text: 'Menu' }));
   const wrap = h('div', { class: 'menu' }); app.append(wrap);
-  if (window.__LIFEOS_FEED && S.mode !== 'morning') { wrap.append(planSection(), mrow('Settings', 'Voice, name and daily focus', () => nav('settings')), mrow('Sign out', 'Use another account', () => { fetch('/api/staff/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {}).then(() => { S.feedAuth = false; S.status = Object.assign({}, S.status, { plan: null }); S.stack = []; S.view = 'next'; render(); }); })); return; }
+  if (window.__LIFEOS_FEED && S.mode !== 'morning') { wrap.append(planSection(), mrow('Settings', 'Account, voice, name and daily focus', () => nav('settings')), mrow('Sign out', 'Use another account', () => { fetch('/api/staff/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {}).then(() => { S.feedAuth = false; S.status = Object.assign({}, S.status, { plan: null }); S.stack = []; S.view = 'next'; render(); }); })); return; }
   const sg = suggestionCards();
   if (window.__LIFEOS_FEED) wrap.append(planSection());
   if (sg.length) wrap.append(section('m_sug', 'Suggested changes', 'You decide; nothing changes by itself', () => sg, true));
@@ -3243,6 +3340,41 @@ function normaliseSettings() {
   sv.levels = Object.assign({}, E.DEFAULTS.levels, sv.levels); sv.levelSince = Object.assign({}, sv.levelSince); sv.identity = Object.assign({}, sv.identity); sv.yearReview = Object.assign({}, sv.yearReview); sv.scorecard = Object.assign({ items: [], walkDone: false }, sv.scorecard); if (!Array.isArray(sv.scorecard.items)) sv.scorecard.items = [];
   if (sv.bibleVersion === 'NIV' && !sv.__v2) { sv.bibleVersion = 'NKJV'; } sv.__v2 = true;
 }
+function accountCard() {
+  const out = [], A = S.acct = S.acct || { step: 'email', email: '' };
+  if (Sync.on) {
+    out.push(h('p', { text: 'Your data follows ' + Sync.email + '. Open Life Focus on another device, sign in with this email, and it is all there. Each device keeps its own copy and works without signal.' }));
+    out.push(h('p', { class: 'note', text: (Sync.last ? 'Last synced ' + ago(new Date(Sync.last).toISOString()) + '.' : 'Not synced yet.') + (Sync.err ? ' ' + Sync.err : '') + ' Book texts and audio stay on the device where you added them.' }));
+    out.push(h('div', { class: 'row', style: 'gap:8px;flex-wrap:wrap' },
+      h('button', { class: 'btn primary', text: Sync.busy ? 'Syncing…' : 'Sync now', onclick: () => { Sync.sync(); } }),
+      h('button', { class: 'btn', text: 'Sign out on this device', onclick: () => { Sync.api('POST', '/api/life/auth/signout').catch(() => {}); Sync.on = false; Sync.keep(); S.acct = { step: 'email', email: '' }; toast('Signed out. The data stays on this device.'); render(); } }),
+      h('button', { class: 'btn danger', text: 'Erase the synced copy', onclick: async () => { if (!confirm('Erase the copy kept on the server? Your devices keep their own data.')) return; const r = await Sync.api('POST', '/api/life/sync/erase'); toast(r.j && r.j.ok ? 'The server copy is erased.' : (r.j && r.j.error) || 'Could not erase it.'); } })));
+    return out;
+  }
+  out.push(h('p', { text: 'Sign in with your email so your data lives in your account and follows you to any device. No password: a 6-digit code arrives by email.' }));
+  if (Sync.err) out.push(h('p', { class: 'note', text: Sync.err }));
+  const email = h('input', { type: 'email', placeholder: 'you@example.com', autocomplete: 'email', inputmode: 'email' }); email.value = A.email;
+  email.addEventListener('input', () => { A.email = email.value.trim(); S.acctTyping = true; });
+  const msg = h('p', { class: 'note', id: 'acctmsg', text: A.step === 'code' ? 'If that email can sign in here, a code is on its way. It lasts 15 minutes.' : 'First time? Be signed in to the CEO panel on this device, then type your email: that is what lets this email in.' });
+  const say = t => { const m = $('#acctmsg'); if (m) m.textContent = t; };
+  const ask = h('button', { class: 'btn primary', text: A.step === 'code' ? 'Send a new code' : 'Send me a code', onclick: async () => {
+    if (!A.email) { say('Type your email first.'); return; }
+    const r = await Sync.api('POST', '/api/life/auth/start', { email: A.email });
+    if (r.j && r.j.ok) { A.step = 'code'; S.acctTyping = false; render(); } else say((r.j && r.j.error) || 'Could not send a code.');
+  } });
+  out.push(h('label', { text: 'Email' }), email);
+  if (A.step === 'code') {
+    const code = h('input', { type: 'text', placeholder: '6-digit code', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 8 });
+    out.push(h('label', { text: 'Code from the email' }), code, h('div', { class: 'row', style: 'margin-top:8px;gap:8px' }, h('button', { class: 'btn primary', text: 'Sign in', onclick: async () => {
+      const r = await Sync.api('POST', '/api/life/auth/verify', { email: A.email, code: code.value });
+      if (r.j && r.j.ok) { Sync.on = true; Sync.email = r.j.email || A.email; Sync.since = 0; Sync.last = 0; Sync.err = ''; Sync.keep(); S.acct = { step: 'email', email: '' }; S.acctTyping = false; toast('Signed in. Syncing…'); Sync.start(); Sync.sync(); render(); }
+      else say((r.j && r.j.error) || 'That code did not work.');
+    } }), ask));
+  } else out.push(h('div', { class: 'row', style: 'margin-top:8px' }, ask));
+  out.push(msg);
+  return out;
+}
+
 function renderSettings() {
   const app = page('settings');
   const s = S.settings, field = (label, el) => [h('label', { text: label }), el];
@@ -3250,6 +3382,7 @@ function renderSettings() {
   const sel = (key, opts) => { const i = h('select'); opts.forEach(o => i.append(h('option', { value: o[0], text: o[1] }))); i.value = s[key]; i.addEventListener('change', () => { s[key] = i.value; saveSettings(); if (S.flow.st.status === 'idle') setupDay(); }); return i; };
   const tog = (key, label) => h('button', { class: 'btn' + (s[key] ? ' sel' : ''), style: s[key] ? 'background:var(--accent);color:var(--accent-ink)' : '', text: label + ': ' + (s[key] ? 'on' : 'off'), onclick: () => { s[key] = !s[key]; saveSettings(); if (S.flow.st.status === 'idle') setupDay(); render(); } });
   if (window.__LIFEOS_FEED) {
+    app.append(section('set_account', 'Account', Sync.on ? Sync.email : 'Not syncing', () => accountCard(), true));
     app.append(section('set_voice', 'Voice', null, () => [h('div', { class: 'row' }, tog('voice', 'Speak aloud')),
       field('Voice (steps, reading and answers all use it)', sel('voiceGender', [['female', 'Female, warm'], ['male', 'Male, warm']])),
       h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Hear this voice', onclick: () => sayLang('Good morning. This is how I will read to you.', 'en') })),
@@ -3375,6 +3508,7 @@ async function boot() {
   $('#app').append(h('div', { class: 'card' }, h('p', { text: 'Loading…' })));
   Voice.init();
   await Store.init();
+  if (window.__LIFEOS_FEED) { Sync.load(); await Sync.bootPull(); }
   const saved = await Store.load('settings');
   S.settings = Object.assign({}, E.DEFAULTS, saved || {}); normaliseSettings();
   // 9 Dec 2026, on Sam's own order: his doctor cleared him to resume lifting and exercise. Done once; the ladder (2, 5, 10, 20 min) takes over from here.
@@ -3387,6 +3521,7 @@ async function boot() {
   S.ready = true; render(); renderVoice();
   setInterval(tickNow, 250);
   loadFeed();
+  if (window.__LIFEOS_FEED) { Sync.start(); fetch('/api/life/me', { credentials: 'same-origin' }).then(r => r.json()).then(j => { if (j && j.ok && !j.signed_in && Sync.on) Sync.expired(); }).catch(() => {}); }
   if ('serviceWorker' in navigator && window.__LIFEOS_PWA) { try { navigator.serviceWorker.register('sw.js'); } catch (e) {} }
 }
 boot();
