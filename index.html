@@ -2028,7 +2028,6 @@ function renderMenu() {
   app.append(h('div', { class: 'topbar' }, h('button', { class: 'backbtn', text: '✕ Close', onclick: back }), h('div', { class: 'ttl', text: '' }), h('span', { style: 'width:46px;flex:none' })));
   app.append(h('h1', { class: 'menuttl', text: 'Menu' }));
   const wrap = h('div', { class: 'menu' }); app.append(wrap);
-  if (window.__LIFEOS_FEED && S.mode !== 'morning') { wrap.append(planSection(), mrow('Settings', 'Account, voice, name and daily focus', () => nav('settings')), mrow('CEO panel', 'The full panel on the website: bots, health, inbox', () => { location.href = '/ceo?web=1'; }), mrow('Sign out', 'Use another account', () => { fetch('/api/staff/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {}).then(() => { S.feedAuth = false; S.status = Object.assign({}, S.status, { plan: null }); S.stack = []; S.view = 'next'; render(); }); })); return; }
   const sg = suggestionCards();
   if (window.__LIFEOS_FEED) wrap.append(planSection());
   if (sg.length) wrap.append(section('m_sug', 'Suggested changes', 'You decide; nothing changes by itself', () => sg, true));
@@ -2065,6 +2064,9 @@ function renderMenu() {
     mrow('Habits scorecard', 'One honest look at what you do all day', () => nav('scorecard'))], false));
   wrap.append(section('m_sys', 'Connected systems', 'What the live data says', () => [mrow('Pulse', 'Site, SOPs, orders', () => nav('pulse'))], false));
   wrap.append(section('m_set', 'Settings', 'Voice, times, backup', () => [mrow('Settings', 'Voice, walk time, trial, backup and restore', () => nav('settings'))], false));
+  if (window.__LIFEOS_FEED) wrap.append(section('m_ceo', 'CEO and account', 'The full panel on the website, sign out', () => [
+    mrow('CEO panel', 'The full panel on the website: bots, health, inbox', () => { location.href = '/ceo?web=1'; }),
+    mrow('Sign out of the CEO', 'Use another account', () => { fetch('/api/staff/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {}).then(() => { S.feedAuth = false; S.status = Object.assign({}, S.status, { plan: null }); S.stack = []; S.view = 'home'; render(); }); })], false));
   wrap.append(h('p', { class: 'note', id: 'storenote', text: storeNote() }));
 }
 // ---------- the plan fed by the CEO panel (only what is being worked on, plus grave alerts); marks go back to the CEO ----------
@@ -3392,7 +3394,6 @@ function renderSettings() {
       h('p', { class: 'note', text: 'Say: done, next, previous, skip, pause, read again, or "answer" and then your answer. After a pause, say my name or "activate".' })], true));
     app.append(section('set_focus', 'Daily focus', null, () => [field('Tasks to finish per day before I say it is enough', num('focus', 1, 8)),
       h('p', { class: 'note', text: 'Part of the day stays free on purpose. You can always ask for one more.' })], true));
-    return;
   }
   app.append(section('set_day', 'Your day', null, () => [
     field('Walk to work, in minutes (measure it once and set it)', num('walkMin', 5, 120)),
@@ -3404,7 +3405,7 @@ function renderSettings() {
     h('div', { style: 'margin-top:10px' }, tog('frenchDays', 'French on Tue and Thu')),
     field("Change today's passage (e.g. John 3)", (() => { const i = h('input', { type: 'text', placeholder: E.bibleRef(S.iso, s) }); i.value = (s.passageOverride && s.passageOverride[S.iso]) || ''; i.addEventListener('change', () => { s.passageOverride = s.passageOverride || {}; if (i.value.trim()) s.passageOverride[S.iso] = i.value.trim(); else delete s.passageOverride[S.iso]; saveSettings(); if (S.flow.st.status === 'idle') setupDay(); }); return i; })()),
     h('p', { class: 'note', text: 'Default plan: Proverbs by day of the month. The text on screen is the World English Bible (English) or Darby (French); your chosen version opens on Bible Gateway.' })], false));
-  app.append(section('set_voice', 'Voice', null, () => [h('div', { class: 'row' }, tog('voice', 'Speak aloud'), tog('readAloud', 'Read each step aloud')),
+  if (!window.__LIFEOS_FEED) app.append(section('set_voice', 'Voice', null, () => [h('div', { class: 'row' }, tog('voice', 'Speak aloud'), tog('readAloud', 'Read each step aloud')),
     field('Voice (this copy uses the best voice your phone has of that kind)', sel('voiceGender', [['female', 'Female'], ['male', 'Male']])),
     h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Hear this voice', onclick: () => sayLang('Good morning. This is how I will read to you.', 'en') })),
     field('Speaking speed', sel('rate', [['0.8', 'Slower'], ['1', 'Normal'], ['1.2', 'Faster']])),
