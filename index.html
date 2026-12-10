@@ -1574,6 +1574,8 @@ function handleHeard(text) {
     const m = { previous: lc.prev, next: lc.next, skip: lc.next, repeat: lc.read }[pc.cmd]; if (m) m();
     return;
   }
+  if (S.ws && S.ws.on && S.ws.cd && /\b(stay|cancel|wait|stop|hold)\b/i.test(String(text))) { wsStay(); return; }
+  if (S.ws && S.ws.on && S.view === 'worksession' && /\b(start|go|ready|next|begin)\b/i.test(String(text))) { Voice.stopSpeech(); wsBegin(); return; }
   if (S.view === 'next' && S.taskCtl) {
     const c = S.taskCtl;
     if (Voice.paused) {
@@ -1942,10 +1944,70 @@ function copyAnswers(cats) {
   if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(() => toast('Copied ' + lines.length + ' answer(s)'), () => toast('Could not copy'));
   else toast('Copy is not available here');
 }
+// ---------- WORK SESSION (Life Focus): you arrive at work, tap once; the app speaks a brief of the day, then takes each task with a
+// 5-second countdown before it starts (the chance to say "stay"), and you answer by voice. Same flow as the morning. ----------
+function wsOpenCount() { return planCats().reduce((n, c) => n + c.open.length, 0); }
+function workBrief() {
+  const pl = S.status && S.status.plan; if (!pl || !pl.sprint) return [];
+  const cats = planCats().filter(c => c.open.length), n = cats.reduce((a, c) => a + c.open.length, 0), out = [];
+  (pl.alerts || []).slice(0, 1).forEach(al => out.push('Important, ' + al.area + ': ' + String(al.text).slice(0, 110) + '.'));
+  out.push(n ? (n + (n === 1 ? ' task is open today.' : ' tasks are open today.')) : 'Nothing is open right now.');
+  cats.slice(0, 6).forEach(c => out.push(c.label + ': ' + c.open.length + '.'));
+  const today = cats.find(c => c.id === 'today');
+  if (today) out.push('On the clock: ' + today.open.slice(0, 3).map(x => (x.time ? x.time + ', ' : '') + taskParts(x).title).join('; ') + '.');
+  const g = (pl.goals || []).slice(0, 3).map(x => x.label + ' ' + x.value + ' of ' + x.target); if (g.length) out.push('Numbers: ' + g.join(', ') + '.');
+  return out;
+}
+function wsEnd(msg) { const was = S.ws && S.ws.on; clearInterval(S.wsTimer); S.wsTimer = null; S.ws = null; if (msg && was) { toast(msg); say(msg); } }
+function startWorkSession() {
+  if (!window.__LIFEOS_FEED || E.isSabbath(Date.now())) return;
+  unlockAudio(); if (!S.settings.voice) { S.settings.voice = true; saveSettings(); renderVoice(); }
+  const lines = workBrief(); if (!wsOpenCount()) { toast('Nothing is open right now.'); return; }
+  S.ws = { on: true, stage: 'brief', lines, said: false, fresh: false, cd: null }; S.mode = 'work'; S.view = 'worksession'; S.stack = []; render();
+}
+function wsBegin() {                                                    // from the brief into the first task, which the normal task screen reads aloud
+  if (!S.ws || !S.ws.on) return; clearInterval(S.wsTimer); S.wsTimer = null;
+  const c = planCats().find(x => x.open.length); S.ws.stage = 'run'; S.ws.fresh = false; S.ws.cd = null; S.spoken = null; if (c) S.nextCat = c.id;
+  S.view = 'next'; S.stack = []; render();
+}
+function wsStay() { Voice.stopSpeech(); if (S.ws && S.ws.announced) S.spoken = S.ws.announced; const t = S.ws && S.ws.stage === 'run'; clearInterval(S.wsTimer); S.wsTimer = null; if (S.ws) S.ws.on = false; S.ws = null; if (t) { render(); } else { S.view = 'next'; S.stack = []; render(); } }
+function cdBox(id, text, onStart, onStay) {
+  return h('div', { class: 'cd' }, h('div', { class: 'in' }, h('div', { class: 'msg', id: id + 'msg', text }), h('div', { class: 'bar' }, h('i', { id: id + 'bar' })),
+    h('div', { class: 'row' }, h('button', { class: 'btn primary', style: 'min-height:64px;font-size:19px', text: 'Start now', onclick: onStart }), h('button', { class: 'btn', style: 'min-height:64px;font-size:19px', text: 'Stay here', onclick: onStay }))));
+}
+function wsRunCountdown(id, label, sec, done) {                          // fills the bar and calls done() when the time is up
+  clearInterval(S.wsTimer); const end = (S.ws.cd && S.ws.cd.id === id && S.ws.cd.end) || (Date.now() + sec * 1000); S.ws.cd = { id, end };
+  const tick = () => {
+    const left = Math.max(0, end - Date.now()), m = $('#' + id + 'msg'), b = $('#' + id + 'bar');
+    if (m) m.textContent = label + ' in ' + Math.ceil(left / 1000); if (b) b.style.width = (100 - 100 * left / (sec * 1000)) + '%';
+    if (left <= 0) { clearInterval(S.wsTimer); S.wsTimer = null; S.ws.cd = null; done(); }
+  };
+  S.wsTimer = setInterval(tick, 150); tick();
+}
+function renderWorkSession() {
+  const app = clearScreen(), ws = S.ws; app.append(h('div', { class: 'topbar' }, h('div', { class: 'brand', text: 'Work session' }), menuBtn()));
+  if (!ws || !ws.on) { app.append(h('div', { class: 'hero' }, h('h1', { text: 'Work session' }), h('button', { class: 'awake', text: 'Start my work session', onclick: startWorkSession }))); return; }
+  app.append(h('div', { class: 'hero', style: 'justify-content:flex-start;padding-top:18px' }, h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: 'Your brief' }),
+    h('div', { class: 'lines' }, ws.lines.map(l => h('p', { text: l })))));
+  app.style.paddingBottom = '290px'; const host = h('div', { id: 'wshost' }); app.append(host);
+  const go = () => { Voice.stopSpeech(); wsBegin(); };
+  const startCd = () => { if (!S.ws || !S.ws.on || S.view !== 'worksession') return; host.append(cdBox('wsb', 'First task', go, wsStay)); wsRunCountdown('wsb', 'First task', 5, go); };
+  if (!ws.said) { ws.said = true; const sp = Voice.say(ws.lines.join(' ') + ' The first task starts in 5 seconds. Say stay to cancel.'); Promise.resolve(sp).then(startCd, startCd); }
+  else if (ws.cd) startCd();
+}
+// after Done inside a session: the next task waits 5 seconds (say "stay" to hold), then is read aloud by itself
+function wsAfterDone(app, t, parts, cat, idx) {
+  const go = () => { const m = $('#wsnmsg'); if (m && m.closest('.cd')) m.closest('.cd').remove(); S.ws.fresh = false; S.ws.announced = null; S.spoken = t.k; say(taskSpeech(parts, cat, idx)); };
+  const stay = () => { Voice.stopSpeech(); S.spoken = t.k; wsEnd(); render(); };
+  app.append(cdBox('wsn', 'Next: ' + parts.title, go, stay));
+  if (S.ws.announced !== t.k) { S.ws.announced = t.k; S.ws.cd = null; say('Next: ' + parts.title + '. Say stay to cancel.'); }
+  wsRunCountdown('wsn', 'Next: ' + parts.title, 5, go);
+}
 function renderNext() {
   const app = page('next', true), pl = S.status && S.status.plan, cats = planCats();
   if (!S.stack.length) app.append(appTabs('work'));
   if (S.feedAuth === false && !pl) { app.append(signInCard()); return; }
+  if (window.__LIFEOS_FEED && pl && pl.sprint && !(S.ws && S.ws.on) && wsOpenCount() && !E.isSabbath(Date.now())) app.append(h('div', { class: 'card' }, h('h3', { text: 'Arrived at work?' }), h('p', { class: 'note', text: 'One tap. You hear the brief of the day, then each task starts by itself after 5 seconds.' }), h('div', { class: 'row' }, h('button', { class: 'btn primary', text: 'Start my work session', onclick: startWorkSession }))));
   if (!pl || !pl.sprint) { app.append(h('div', { class: 'hero' }, h('h1', { text: 'Nothing planned' }), h('p', { class: 'sub', text: 'No active plan for today.' }))); return; }
   if (E.isSabbath(Date.now())) { app.append(h('div', { class: 'hero' }, h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: 'Sabbath rest' }), h('p', { class: 'sub', text: 'No tasks until sunset on Saturday. Worship, family and rest come first.' }))); return; }
   const withOpen = cats.filter(c => c.open.length), nums = (pl.goals || []);
@@ -1976,8 +2038,9 @@ function renderNext() {
     return;
   }
   const cat = cats.find(c => c.id === S.nextCat);
-  if (!cat) { hero.append(h('div', { class: 'eyebrow', text: pl.sprint.name }), h('h1', { text: 'All clear' }), h('p', { class: 'sub', text: 'Nothing open right now. New tasks appear here as they come up.' })); return; }
+  if (!cat) { wsEnd('All clear. The work session is finished.'); hero.append(h('div', { class: 'eyebrow', text: pl.sprint.name }), h('h1', { text: 'All clear' }), h('p', { class: 'sub', text: 'Nothing open right now. New tasks appear here as they come up.' })); return; }
   if (doneToday() >= focusQuota()) {
+    wsEnd("That's enough for today. The work session is finished.");
     hero.append(h('div', { class: 'eyebrow', text: 'Today' }), h('h1', { text: "That's enough for today" }), h('p', { class: 'sub', text: doneToday() + ' done. The rest of the day is yours on purpose.' }),
       h('button', { class: 'awake', style: 'min-width:min(260px,80%);min-height:64px;font-size:19px', text: 'Do one more', onclick: () => { bumpToday(0, true); render(); } }));
     S.taskCtl = null; return;
@@ -2003,7 +2066,7 @@ function renderNext() {
   };
   box.addEventListener('input', () => { clearTimeout(timer); saved.textContent = ''; timer = setTimeout(saveNow, 800); });
   box.addEventListener('blur', saveNow);
-  const doDone = () => { saveNow(); Voice.stopSpeech(); bumpToday(1); S.lastDone = { sprint: t.sprint, k: t.k, ref: t.ref, label: parts.title, cat: cat.id }; planSet(t.sprint, t.k, t.ref, true); };
+  const doDone = () => { saveNow(); Voice.stopSpeech(); if (S.ws && S.ws.on) S.ws.fresh = true; bumpToday(1); S.lastDone = { sprint: t.sprint, k: t.k, ref: t.ref, label: parts.title, cat: cat.id }; planSet(t.sprint, t.k, t.ref, true); };
   const doSkip = () => { if (cat.open.length < 2) { toast('This is the last one here.'); return; } saveNow(); Voice.stopSpeech(); (S.settings.ui.skip = S.settings.ui.skip || {})[t.k] = Date.now(); const sn = (S.settings.ui.skipN = S.settings.ui.skipN || {}); sn[t.k] = (sn[t.k] || 0) + 1; saveSettingsSoon(); render(); };
   const skipN = (S.settings.ui.skipN || {})[t.k] || 0;
   const doDrop = () => { if (!confirm('Drop this task? It moves to Done as dropped.')) return; Voice.stopSpeech(); const finish = () => { bumpToday(1); S.lastDone = { sprint: t.sprint, k: t.k, ref: t.ref, label: parts.title, cat: cat.id }; planSet(t.sprint, t.k, t.ref, true); }; if (t.ref.answer) finish(); else ceoPost('/api/ceo/plan/answer', { sprint: t.sprint, key: t.k, text: 'Dropped' }).then(r => { t.ref.answer = r.answer; finish(); }).catch(finish); };
@@ -2034,6 +2097,7 @@ function renderNext() {
   if (S.lastDone) sub.append(h('button', { class: 'ghost', text: 'Undo: ' + S.lastDone.label.slice(0, 24), onclick: () => { const l = S.lastDone; S.lastDone = null; S.nextCat = l.cat; bumpToday(-1); planSet(l.sprint, l.k, l.ref, false); } }));
   app.append(h('div', { class: 'fstage' }, body, h('div', { class: 'factions' }, nav3, sub)));
   // like a morning step: read the new task aloud when the voice is on
+  if (S.ws && S.ws.on && S.ws.fresh && S.spoken !== t.k) { wsAfterDone(app, t, parts, cat, idx); return; }
   if (S.settings.voice && S.spoken !== t.k) { S.spoken = t.k; say(taskSpeech(parts, cat, idx)); }
 }
 // ---------- LEARN: training as cards, read along ----------
@@ -2780,7 +2844,14 @@ function renderReadSession(id) {
       ['read', 'voice', 'audio'].filter(m => m !== ses.mode && (m !== 'audio' || b.audio)).map(m => h('button', { class: 'btn small', text: m === 'read' ? 'Read myself' : m === 'voice' ? 'Voice' : 'Audiobook', onclick: () => nav('reading', { sub: 'session', id, slot, mode: m }) }))));
     // hands-free: the voice or the audiobook starts by itself (the tap that opened this screen, or the countdown in the morning flow, was the go-ahead).
     // If the phone refuses to start sound without a tap, the Play button is right there.
-    if (!window.__LIFEOS_NOAUTO) setTimeout(() => { if (S.rdSession !== ses) return; if (ses.mode === 'voice') ttsBtn.click(); else if (ses.mode === 'audio' && autoPlay) autoPlay(); }, 350);
+    if (!window.__LIFEOS_NOAUTO) setTimeout(async () => {
+      if (S.rdSession !== ses || (ses.mode !== 'voice' && !(ses.mode === 'audio' && autoPlay))) return;
+      // like every other step: say what is starting first (the book, and the chapter when there is one), then begin
+      const intro = 'Reading. ' + shortT(b.title) + '.' + (s.chapter ? ' ' + shortT(s.chapter) + '.' : '');
+      status.textContent = intro; try { unlockAudio(); await speakPara(intro, ses.lang); } catch (e) {}
+      if (S.rdSession !== ses) return;
+      if (ses.mode === 'voice') ttsBtn.click(); else autoPlay();
+    }, 350);
   });
 }
 
@@ -3115,7 +3186,7 @@ function renderVoice() {
 }
 function render() {
   if (!S.ready) return;
-  const views = { next: renderNext, home: renderHome, menu: renderMenu, eveplan: renderEvePlan, routine: renderRoutine, close: renderClose, recipe: renderRecipe, flow: S.flow.st.status === 'running' ? renderFlow : renderHome, done: renderDone, settings: renderSettings, checkin: renderCheckin, review: renderReview, habits: renderHabits, pulse: renderPulse, history: renderHistory, day: renderDay, reader: renderReader, reading: renderReading, scorecard: renderScorecard, yearreview: renderYearReview, learn: renderLearn, ask: renderAsk };
+  const views = { worksession: renderWorkSession, next: renderNext, home: renderHome, menu: renderMenu, eveplan: renderEvePlan, routine: renderRoutine, close: renderClose, recipe: renderRecipe, flow: S.flow.st.status === 'running' ? renderFlow : renderHome, done: renderDone, settings: renderSettings, checkin: renderCheckin, review: renderReview, habits: renderHabits, pulse: renderPulse, history: renderHistory, day: renderDay, reader: renderReader, reading: renderReading, scorecard: renderScorecard, yearreview: renderYearReview, learn: renderLearn, ask: renderAsk };
   if (window.__LIFEOS_FEED && S.view === 'home' && S.mode !== 'morning') S.view = 'next';          // Life Focus opens on Work; the Morning Flow tab brings the routine back
   (views[S.view] || renderHome)();
   const vh = $('#vhost'); if (vh) vh.style.display = ((S.view === 'flow' && S.flow.st.status === 'running') || (S.view === 'next' && S.nextCat !== 'num' && S.nextCat !== 'done') || S.view === 'learn') ? '' : 'none';   // the voice bar belongs to the running flow only
