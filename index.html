@@ -2028,7 +2028,7 @@ function renderMenu() {
   app.append(h('div', { class: 'topbar' }, h('button', { class: 'backbtn', text: '✕ Close', onclick: back }), h('div', { class: 'ttl', text: '' }), h('span', { style: 'width:46px;flex:none' })));
   app.append(h('h1', { class: 'menuttl', text: 'Menu' }));
   const wrap = h('div', { class: 'menu' }); app.append(wrap);
-  if (window.__LIFEOS_FEED && S.mode !== 'morning') { wrap.append(planSection(), mrow('Settings', 'Account, voice, name and daily focus', () => nav('settings')), mrow('Sign out', 'Use another account', () => { fetch('/api/staff/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {}).then(() => { S.feedAuth = false; S.status = Object.assign({}, S.status, { plan: null }); S.stack = []; S.view = 'next'; render(); }); })); return; }
+  if (window.__LIFEOS_FEED && S.mode !== 'morning') { wrap.append(planSection(), mrow('Settings', 'Account, voice, name and daily focus', () => nav('settings')), mrow('CEO panel', 'The full panel on the website: bots, health, inbox', () => { location.href = '/ceo?web=1'; }), mrow('Sign out', 'Use another account', () => { fetch('/api/staff/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {}).then(() => { S.feedAuth = false; S.status = Object.assign({}, S.status, { plan: null }); S.stack = []; S.view = 'next'; render(); }); })); return; }
   const sg = suggestionCards();
   if (window.__LIFEOS_FEED) wrap.append(planSection());
   if (sg.length) wrap.append(section('m_sug', 'Suggested changes', 'You decide; nothing changes by itself', () => sg, true));
