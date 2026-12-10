@@ -289,7 +289,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
   const enableWork = on => { WORK_ON = !!on; };
   const live = () => WORK_ON ? HABITS.concat(WORK_HABITS) : HABITS.slice();
   const HABIT_STEP = { bible: 'bible', prayer: 'prayer', move: 'move', grow: 'grow_learn', one: 'one', write: 'write', wsales: 'w_sales', wpend: 'w_pend', wcode: 'w_code' };
-  const HABIT_TITLE = { bible: 'Bible reading', prayer: 'Prayer and quiet', move: 'Movement', grow: 'Grow block', one: "Today's one move", write: 'Notebook', wsales: 'Sales contacts', wpend: 'Pending chats', wcode: 'Code and deploy review' };
+  const HABIT_TITLE = { bible: 'Bible reading', prayer: 'Prayer and quiet', move: 'Movement', grow: 'Grow block', one: "Today's one move", write: 'Notebook', wsales: 'Outreach messages', wpend: 'Pending chats', wcode: 'Code and deploy review' };
   const LEVEL_NAMES = ['Seed', 'Sprout', 'Steady', 'Full'];
   // Identity (Atomic Habits): each finished habit is one VOTE for the person Sam wants to be. The lines are his to edit; the app never
   // claims identity has changed, it only counts votes (Master Plan: never infer a changed identity from a checkbox).
@@ -304,7 +304,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
     grow: { mins: [3, 6, 12, 20], split: [[3, 0, 0], [4, 2, 0], [6, 3, 3], [10, 5, 5]] },   // learn / integrate / apply
     one: { mins: [1, 2, 3, 5] },
     write: { mins: [2, 4, 7, 10] },
-    wsales: { mins: [10, 20, 30, 45], count: [3, 6, 10, 15] },     // contacts a day; the minutes are the time box
+    wsales: { mins: [9, 15, 24, 30], count: [3, 5, 8, 10] },        // outreach messages a day (10 is the CEO's Cycle 1 number); about 3 minutes each
     wpend: { mins: [5, 8, 12, 15] },
     wcode: { mins: [10, 20, 30, 45] },
   };
@@ -563,13 +563,13 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
       if (ch.commute) day.steps.push({ id: 'commute_read', group: 'Commute', title: 'Read: ' + ch.commute.title, kind: 'read', min: ch.commute.mins || 15, book: true, slot: 'commute',
         lines: ['Your book reads to you by itself, from where you stopped, and moves on when it ends. Say stay to cancel.'], speak: 'Commute reading.' });
       if (w.brief && w.brief.length) day.steps.push({ id: 'w_brief', group: 'Work', title: 'Your work brief', kind: 'read', min: 2, lines: w.brief, speak: 'Work brief. Say next when you are ready.' });
-      (w.items || []).forEach(it => day.steps.push({ id: 'p_' + it.key, group: it.group || 'Work', title: it.title, kind: 'read', min: it.min || 10, lines: (it.lines || []).concat(it.why ? ['Why: ' + it.why] : []), plan: { sprint: it.sprint, key: it.key }, time: it.time || '',
+      (w.items || []).forEach(it => day.steps.push({ id: 'p_' + it.key, group: it.group || 'Work', title: it.title, kind: it.timer ? 'timer' : 'read', min: it.min || 5, lines: (it.lines || []).concat(it.why ? ['Why: ' + it.why] : []), plan: { sprint: it.sprint, key: it.key, closes: it.closes || '' }, time: it.time || '', visit: !!it.visit,
         capture: { key: 'ans_' + it.key, label: 'Your answer or note (goes to your CEO)' }, speak: it.title + '. Say next when you are finished.' }));
       if (w.habits !== false) {
         const sl = eff('wsales'), n = Math.max(1, Math.round(LADDER.wsales.count[sl - 1] * half('wsales')));
-        day.steps.push({ id: 'w_sales', habit: 'wsales', level: sl, group: 'Sales', title: 'Sales contacts: ' + n, kind: 'timer', min: Math.max(5, Math.round(LADDER.wsales.mins[sl - 1] * half('wsales'))),
-          lines: [rescueLine('wsales'), 'Reach ' + n + ' people who can say yes: calls, visits or WhatsApp. Say what you do in one clear sentence, then ask.', 'Tap Done when you reach the number.'].filter(Boolean),
-          capture: { key: 'sales_n', label: 'How many did you reach?' }, speak: 'Sales. ' + n + ' contacts. Say next when you are done.' });
+        day.steps.push({ id: 'w_sales', habit: 'wsales', level: sl, group: 'Outreach', title: 'Outreach: ' + n + (n === 1 ? ' message' : ' messages'), kind: 'timer', min: Math.max(5, Math.round(LADDER.wsales.mins[sl - 1] * half('wsales'))),
+          lines: [rescueLine('wsales'), 'Send ' + n + ' personal WhatsApp invites or follow-ups to people on your warm list. One clear sentence, then ask.', 'Before 3 pm, and never from Friday sunset to Saturday sunset.', 'Tap Done when you have sent them.'].filter(Boolean),
+          capture: { key: 'sales_n', label: 'How many did you send?' }, speak: 'Outreach. ' + n + (n === 1 ? ' message.' : ' messages.') + ' Say next when you are done.' });
         const pl = eff('wpend'), pm = Math.max(3, Math.round(LADDER.wpend.mins[pl - 1] * half('wpend')));
         day.steps.push({ id: 'w_pend', habit: 'wpend', level: pl, group: 'Customers', title: 'Answer pending chats', kind: 'timer', min: pm,
           lines: [rescueLine('wpend'), 'Open Pendientes in the CEO and answer the people who have waited longest first.'].filter(Boolean), speak: 'Pending chats. ' + pm + ' minutes.' });
@@ -622,6 +622,9 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
       st.phase = 'countdown'; st.nextIdx = st.idx + 1; st.cdEnds = now + this.s.autoAdvanceSec * 1000;
       return [{ type: 'countdown', next, sec: this.s.autoAdvanceSec }].concat(vote);
     }
+    // the morning finished earlier (before the work part existed in the plan, or you stopped): carry on with the first step that never started
+    nextPending() { return this.st.status === 'done' ? this.day.steps.findIndex(s => !this.st.steps[s.id]) : -1; }
+    continueDay(now) { const i = this.nextPending(); if (i < 0) return []; this.st.status = 'running'; this.st.ended = false; return this._begin(i, now); }
     cancel(now) {          // "stay": not done with this step yet
       const st = this.st; if (st.phase !== 'countdown') return [];
       const step = this.step, r = this._rec(step.id);
@@ -1360,14 +1363,32 @@ function buildChain() {
   if (!window.__LIFEOS_FEED) return null;
   let commute = null;
   try { const rd = RD(), b = rd.activeId && rd.books[rd.activeId]; if (b && b.status !== 'done') commute = { title: shortT(b.title), mins: R.slotLength(b, rcfg(), 'commute', false) }; } catch (e) { commute = null; }
-  const items = [], pl = S.status && S.status.plan;
+  const items = [], used = new Set(), pl = S.status && S.status.plan;
   if (pl && pl.sprint) {
-    const cats = planCats(), today = cats.find(c => c.id === 'today'), quota = focusQuota();
-    const take = (x, g) => { const t = taskParts(x), r = x.ref || {}; items.push({ key: x.k, sprint: x.sprint, title: t.title, lines: t.lines.concat(r.tiny ? ['Start small: ' + r.tiny] : []), why: r.why || '', min: r.min || 10, time: x.time || '', group: g }); };
-    if (today) today.open.slice(0, 8).forEach(x => take(x, 'On the clock'));
-    cats.filter(c => c.id !== 'today').forEach(c => c.open.forEach(x => { if (items.length < Math.max(quota, 3) && !items.some(i => i.key === x.k)) take(x, c.label); }));
+    // ONE small action per step (Atomic Habits): a CEO event that lists several things is split into its own steps, one call each;
+    // anything longer than 5 minutes becomes a 5-minute block (Done = finished, Partly done = it stays open for tomorrow).
+    const cats = planCats(), today = cats.find(c => c.id === 'today'), byId = {};
+    cats.filter(c => c.id !== 'today').forEach(c => c.all.forEach(x => { byId[x.k] = Object.assign({ group: c.label }, x); }));
+    const mk = (x, o) => {
+      o = o || {}; const t = taskParts(x), r = x.ref || {}, mins = Math.max(1, r.min || o.min || 5), timer = !o.visit && mins > 5;
+      const lines = t.lines.slice(); if (r.tiny) lines.push('Start small: ' + r.tiny);
+      if (timer) lines.push('About ' + mins + ' minutes in all. Work on it for 5 now. Done when it is finished; Partly done keeps it for tomorrow.');
+      items.push({ key: x.k, sprint: x.sprint, title: t.title, lines, why: r.why || '', min: timer ? 5 : Math.min(mins, o.visit ? 30 : 5), timer, time: x.time || o.time || '', group: o.group || x.group || 'Work', visit: !!o.visit, closes: '' });
+      used.add(x.k); return items[items.length - 1];
+    };
+    ((today && today.open) || []).forEach(x => {
+      const r = x.ref || {};
+      if (r.kind === 'block') return;                                  // the agenda blocks are the time windows, not tasks
+      if (r.steps && r.steps.length) {
+        let last = null; r.steps.forEach(id => { const st = byId[id]; if (st && !st.ref.done && !used.has(id)) last = mk(st, { group: 'Calls' }); });
+        if (last) last.closes = x.k; return;
+      }
+      if (/^Stops?\s*\d/.test(String(x.label || ''))) { mk(x, { visit: true, min: 30, group: 'Visit' }); return; }
+      mk(x, { min: 10, group: 'On the clock' });
+    });
+    cats.filter(c => c.id !== 'today').forEach(c => c.open.forEach(x => { if (items.length < Math.max(focusQuota(), 3) && !used.has(x.k)) mk(Object.assign({ group: c.label }, x), { group: c.label }); }));
   }
-  return { commute, work: { brief: pl && pl.sprint ? workBrief() : [], items } };
+  return { commute, work: { brief: workBriefFor(items), items } };
 }
 // the plan of any date, as it was when that day ran
 function planFor(iso) {
@@ -1700,6 +1721,7 @@ function planDoneFromFlow(step) {
   if (ans) ceoPost('/api/ceo/plan/answer', { sprint: p.sprint, key: p.key, text: ans }).catch(() => {});
   bumpToday(1);
   if (it && !it.ref.done) planSet(p.sprint, p.key, it.ref, true);
+  if (p.closes) { const ev = planCats().reduce((a, c) => a || c.all.find(x => x.k === p.closes), null); if (ev && !ev.ref.done) planSet(p.sprint, p.closes, ev.ref, true); }
 }
 function startBookStep(step) {
   const rd = RD(), b = rd.activeId && rd.books[rd.activeId]; if (!b || b.status === 'done' || window.__LIFEOS_NOBOOKAUTO) return false;
@@ -1838,6 +1860,7 @@ function finishedHero(hero) {
 }
 // Life Focus keeps the morning flow and the work together: two tabs at the top level
 function appTabs(active) {
+  return document.createComment('');          // one place: the day is one flow, there is no separate Work tab (10 Dec, Sam)
   if (!window.__LIFEOS_FEED) return document.createComment('');
   return h('div', { class: 'nav', style: 'margin:0 0 8px' },
     h('button', { class: active === 'morning' ? 'on' : '', text: 'Morning Flow', onclick: () => { Voice.stopSpeech(); S.mode = 'morning'; goTop('home'); } }),
@@ -1860,6 +1883,7 @@ function renderHome() {
       h('button', { class: 'awake', text: 'Continue', onclick: () => { S.view = 'flow'; render(); } }));
   } else {
     finishedHero(hero);
+    if (window.__LIFEOS_FEED && S.flow.nextPending() >= 0) hero.append(h('button', { class: 'awake', style: 'margin-top:14px', text: 'Continue my day', onclick: () => { unlockAudio(); handleEvents(S.flow.continueDay(Date.now()), Date.now()); requestWake(); } }));
   }
   const rc = homeReadingCard(); if (rc) app.append(rc);
 }
@@ -2010,16 +2034,22 @@ function copyAnswers(cats) {
 // ---------- WORK SESSION (Life Focus): you arrive at work, tap once; the app speaks a brief of the day, then takes each task with a
 // 5-second countdown before it starts (the chance to say "stay"), and you answer by voice. Same flow as the morning. ----------
 function wsOpenCount() { return planCats().reduce((n, c) => n + c.open.length, 0); }
+// the brief is DAILY: today's steps and tomorrow's appointments, never the whole cycle
+function workBriefFor(items) {
+  const pl = S.status && S.status.plan; if (!pl || !pl.sprint) return [];
+  const out = [], mins = items.reduce((n, i) => n + (i.min || 0), 0), visits = items.filter(i => i.visit);
+  (pl.alerts || []).slice(0, 1).forEach(al => out.push('Important, ' + al.area + ': ' + String(al.text).slice(0, 110) + '.'));
+  out.push(items.length ? 'Today: ' + items.length + (items.length === 1 ? ' step' : ' steps') + ', about ' + mins + ' minutes. One at a time, each after a 5-second countdown.' : 'Nothing is scheduled for today.');
+  if (visits.length) out.push(visits.length + (visits.length === 1 ? ' stop' : ' stops') + ' today' + (visits[0].time ? ', the first at ' + visits[0].time : '') + '.');
+  if (items.length) out.push('First: ' + items[0].title + '.');
+  const short = x => String(x.label || '').replace(/\s*\(.*$/, '').slice(0, 60);
+  const tm = (pl.tomorrow || []).filter(x => x.kind === 'event');
+  if (tm.length) out.push('Tomorrow: ' + tm.slice(0, 2).map(x => (x.time ? x.time + ', ' : '') + short(x)).join('; ') + (tm.length > 2 ? '; and ' + (tm.length - 2) + ' more.' : '.'));
+  return out;
+}
 function workBrief() {
   const pl = S.status && S.status.plan; if (!pl || !pl.sprint) return [];
-  const cats = planCats().filter(c => c.open.length), n = cats.reduce((a, c) => a + c.open.length, 0), out = [];
-  (pl.alerts || []).slice(0, 1).forEach(al => out.push('Important, ' + al.area + ': ' + String(al.text).slice(0, 110) + '.'));
-  out.push(n ? (n + (n === 1 ? ' task is open today.' : ' tasks are open today.')) : 'Nothing is open right now.');
-  cats.slice(0, 6).forEach(c => out.push(c.label + ': ' + c.open.length + '.'));
-  const today = cats.find(c => c.id === 'today');
-  if (today) out.push('On the clock: ' + today.open.slice(0, 3).map(x => (x.time ? x.time + ', ' : '') + taskParts(x).title).join('; ') + '.');
-  const g = (pl.goals || []).slice(0, 3).map(x => x.label + ' ' + x.value + ' of ' + x.target); if (g.length) out.push('Numbers: ' + g.join(', ') + '.');
-  return out;
+  return workBriefFor(((buildChain() || {}).work || {}).items || []);
 }
 function wsEnd(msg) { const was = S.ws && S.ws.on; clearInterval(S.wsTimer); S.wsTimer = null; S.ws = null; if (msg && was) { toast(msg); say(msg); } }
 function startWorkSession() {
@@ -2070,8 +2100,6 @@ function renderNext() {
   const app = page('next', true), pl = S.status && S.status.plan, cats = planCats();
   if (!S.stack.length) app.append(appTabs('work'));
   if (S.feedAuth === false && !pl) { app.append(signInCard()); return; }
-  if (window.__LIFEOS_FEED && S.flow && S.flow.st.status === 'running' && S.day.chain) app.append(h('div', { class: 'card' }, h('h3', { text: 'Your day is running' }), h('p', { class: 'note', text: 'The work part is in the same flow as the morning: it moves from one step to the next by itself.' }), h('div', { class: 'row' }, h('button', { class: 'btn primary', text: 'Back to my day', onclick: () => { S.mode = 'morning'; S.view = 'flow'; S.stack = []; render(); } }))));
-  else if (window.__LIFEOS_FEED && pl && pl.sprint && !(S.ws && S.ws.on) && wsOpenCount() && !E.isSabbath(Date.now())) app.append(h('div', { class: 'card' }, h('h3', { text: 'Arrived at work?' }), h('p', { class: 'note', text: 'One tap. You hear the brief of the day, then each task starts by itself after 5 seconds.' }), h('div', { class: 'row' }, h('button', { class: 'btn primary', text: 'Start my work session', onclick: startWorkSession }))));
   if (!pl || !pl.sprint) { app.append(h('div', { class: 'hero' }, h('h1', { text: 'Nothing planned' }), h('p', { class: 'sub', text: 'No active plan for today.' }))); return; }
   if (E.isSabbath(Date.now())) { app.append(h('div', { class: 'hero' }, h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: 'Sabbath rest' }), h('p', { class: 'sub', text: 'No tasks until sunset on Saturday. Worship, family and rest come first.' }))); return; }
   const withOpen = cats.filter(c => c.open.length), nums = (pl.goals || []);
@@ -3251,7 +3279,7 @@ function renderVoice() {
 function render() {
   if (!S.ready) return;
   const views = { worksession: renderWorkSession, next: renderNext, home: renderHome, menu: renderMenu, eveplan: renderEvePlan, routine: renderRoutine, close: renderClose, recipe: renderRecipe, flow: S.flow.st.status === 'running' ? renderFlow : renderHome, done: renderDone, settings: renderSettings, checkin: renderCheckin, review: renderReview, habits: renderHabits, pulse: renderPulse, history: renderHistory, day: renderDay, reader: renderReader, reading: renderReading, scorecard: renderScorecard, yearreview: renderYearReview, learn: renderLearn, ask: renderAsk };
-  if (window.__LIFEOS_FEED && S.view === 'home' && S.mode !== 'morning') S.view = 'next';          // Life Focus opens on Work; the Morning Flow tab brings the routine back
+  // (Life Focus no longer opens on a separate Work screen)          // Life Focus opens on Work; the Morning Flow tab brings the routine back
   (views[S.view] || renderHome)();
   const vh = $('#vhost'); if (vh) vh.style.display = ((S.view === 'flow' && S.flow.st.status === 'running') || (S.view === 'next' && S.nextCat !== 'num' && S.nextCat !== 'done') || S.view === 'learn') ? '' : 'none';   // the voice bar belongs to the running flow only
   renderVoice();
