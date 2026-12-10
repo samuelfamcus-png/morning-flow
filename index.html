@@ -159,6 +159,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
 .chips{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
 .askbar{position:sticky;bottom:calc(10px + env(safe-area-inset-bottom));background:var(--bg);padding-top:10px}
 /* ---- reading ---- */
+.pbar{height:10px;border-radius:999px;background:var(--card2);border:1px solid var(--line);overflow:hidden;margin:8px 0}.pbar>div{height:100%;background:var(--accent)}.pdots{display:flex;gap:8px;margin-bottom:8px}.pdots span{width:22px;height:22px;border-radius:50%;border:2px solid var(--line);display:inline-block}.pdots span.on{background:var(--accent);border-color:var(--accent)}.pdots span.rest{border-style:dashed}
 .slot{display:flex;gap:10px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}
 .rd{margin:8px 0 150px}.rd p{font-size:21px;line-height:1.7;margin:0 0 16px;padding:2px 6px;border-radius:8px}
 .rd p.rdh{font-weight:700;color:var(--accent);margin-top:22px}.rd p.cur{background:#12271f}.rd p.stop{border-left:3px solid var(--warn)}
@@ -885,6 +886,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
     nightMin: 60,                 // the night session is long and optional
     ttsWpm: 155,                  // words per minute of the phone's voice at 1x
     slotMode: { morning: 'read', commute: 'audio', night: 'audio' },     // default way to take each moment: read | voice | audio
+    reward: { each: '', book: '' },       // Sam's own reward: after each good day, and when a book is finished
     prep: 'Set up tonight: earbuds charged and the audiobook ready on the phone.',
     intent: {                     // implementation intention (time and place), editable
       morning: 'After I get ready, at home, before I leave.',
@@ -1037,6 +1039,18 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
   const good = e => !!e && (e.status === 'done' || e.status === 'min');
   const showedUp = e => !!e && (e.status === 'done' || e.status === 'min' || e.status === 'partial');
 
+  // Days in a row with a good reading day (any book), rest days skipped. If today is not good yet, counting starts from the last reading day,
+  // so a streak is not broken by a day that is still going. Also the best run in the log and the good days in the last 7 days.
+  function streak(log, iso, cfg) {
+    cfg = Object.assign({}, DEFAULTS, cfg); log = log || {};
+    const ok = d => good(log[d]);
+    let d = iso, n = 0; if (!ok(d)) d = lastReadingDay(iso, cfg.restDays) || iso;
+    for (let i = 0; i < 400; i++) { if (isRest(d, cfg.restDays) && !ok(d)) { d = addDays(d, -1); continue; } if (!ok(d)) break; n++; d = addDays(d, -1); }
+    let best = 0, run = 0; const days = Object.keys(log).sort();
+    if (days.length) { for (let x = days[0]; x <= iso && run < 1e6; x = addDays(x, 1)) { if (ok(x)) { run++; best = Math.max(best, run); } else if (!isRest(x, cfg.restDays)) run = 0; } }
+    let week = 0; for (let i = 0; i < 7; i++) if (ok(addDays(iso, -i))) week++;
+    return { days: n, best, week };
+  }
   // The last day before `iso` that was a reading day (not a rest day)
   function lastReadingDay(iso, restDays) { for (let i = 1; i <= 7; i++) { const d = addDays(iso, -i); if (!isRest(d, restDays)) return d; } return null; }
 
@@ -1201,7 +1215,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
     a.push({ w: Math.round(w), s: Math.round(s * 10) / 10 }); a.sort((p, q) => p.w - q.w); return a;
   }
 
-  const api = { effectiveMode, SLOTS, slotLength, wordsFor, sessionForSlot, recordSlot, slotStatus, planDay, DEFAULTS, countWords, parseBook, chunkAt, firstReadable, chapterTitleAt, chapterIndexAt, measureWpm, nextLength, todayLength, proposal, sessionFor, forecast, finishDate, buildPoints, timeAt, wordAt, audioSpan, locate, startOf, chapterAnchors, addAnchor, isRest, lastReadingDay, entryOn, good, showedUp, addDays, isoOf, parseIso };
+  const api = { streak, effectiveMode, SLOTS, slotLength, wordsFor, sessionForSlot, recordSlot, slotStatus, planDay, DEFAULTS, countWords, parseBook, chunkAt, firstReadable, chapterTitleAt, chapterIndexAt, measureWpm, nextLength, todayLength, proposal, sessionFor, forecast, finishDate, buildPoints, timeAt, wordAt, audioSpan, locate, startOf, chapterAnchors, addAnchor, isRest, lastReadingDay, entryOn, good, showedUp, addDays, isoOf, parseIso };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.LifeReading = api;
 })(typeof self !== 'undefined' ? self : this);
 
@@ -1816,7 +1830,9 @@ function renderMenu() {
     mrow('My habits', 'Sizes, streaks, last 14 days', () => nav('habits')),
     mrow('Evening check-in', 'A minute at the end of the day', () => nav('checkin')),
     mrow('History', 'Every day since the trial began', () => nav('history')),
-    mrow('Weekly review', 'Sunday 4:30 pm', () => nav('review'))], false));
+    mrow('Weekly review', 'Sunday 4:30 pm', () => nav('review')),
+    !window.__LIFEOS_FEED ? mrow('Year review', 'December review, then the integrity report in June', () => nav('yearreview')) : null,
+    !window.__LIFEOS_FEED ? mrow('Habits scorecard', 'One honest look at what you do all day', () => nav('scorecard')) : null], false));
   wrap.append(section('m_sys', 'Connected systems', 'What the live data says', () => [mrow('Pulse', 'Site, SOPs, orders', () => nav('pulse'))], false));
   wrap.append(section('m_set', 'Settings', 'Voice, times, backup', () => [mrow('Settings', 'Voice, walk time, trial, backup and restore', () => nav('settings'))], false));
   wrap.append(h('p', { class: 'note', id: 'storenote', text: storeNote() }));
@@ -2297,7 +2313,7 @@ function RD() {
   if (!sv.reading) sv.reading = { v: 1, order: [], activeId: null, books: {}, log: {}, samples: [], cfg: { rule: { kind: 'minutes', value: 1 }, capMin: 30, restDays: [6], startMin: 15 } };
   return sv.reading;
 }
-const rcfg = () => { const c = RD().cfg || {}, d = R.DEFAULTS; return Object.assign({}, d, c, { slotMode: Object.assign({}, d.slotMode, c.slotMode), intent: Object.assign({}, d.intent, c.intent) }); };
+const rcfg = () => { const c = RD().cfg || {}, d = R.DEFAULTS; return Object.assign({}, d, c, { slotMode: Object.assign({}, d.slotMode, c.slotMode), intent: Object.assign({}, d.intent, c.intent), reward: Object.assign({}, d.reward, c.reward) }); };
 const SLOT_LABEL = { morning: 'Morning', commute: 'Commute', night: 'Night' };
 const MODE_LABEL = { read: 'read it myself', voice: 'read aloud by the voice', audio: 'audiobook' };
 function rctx(b) {                                      // what sizing needs: my measured speed, the voice speed, and the audiobook map
@@ -2435,6 +2451,20 @@ function renderReading() {
     }
     const fin = R.finishDate(active, parsed, iso, cfg, true, ctx);
     host.append(h('p', { class: 'note', text: pct(active) + '% read · ' + (fin ? 'at this pace you finish on ' + dayLabel(fin.iso) + ' (' + fin.sessions + ' sessions).' : 'finish date unknown.') + ' Speed: ' + rdWpm() + ' words/min' + (R.measureWpm(rd.samples) ? ' (measured).' : ' (assumed until you read two sessions yourself).') }));
+    { // visible progress: the book, the chapters, the days in a row, and the reward Sam chose
+      const st = R.streak(rd.log, iso, cfg), ci = Math.max(0, R.chapterIndexAt(parsed, active.pos || 0)), nch = Math.max(1, parsed.chapters.length);
+      const bar = h('div', { class: 'pbar', role: 'img', 'aria-label': pct(active) + ' percent of the book read' }, h('div', { style: 'width:' + pct(active) + '%' }));
+      const dots = h('div', { class: 'pdots' }); for (let k = 6; k >= 0; k--) { const d = R.addDays(iso, -k); dots.append(h('span', { class: (R.good(rd.log[d]) ? 'on' : '') + (R.isRest(d, cfg.restDays) ? ' rest' : ''), title: dayLabel(d) })); }
+      const c = h('div', { class: 'card' }, h('div', { class: 'note', style: 'margin:0', text: 'Progress' }), h('h3', { style: 'margin:4px 0', text: pct(active) + '% of ' + shortT(active.title) }), bar,
+        h('p', { class: 'note', text: 'Chapter ' + (ci + 1) + ' of ' + nch + ' · ' + (active.words ? Math.round((active.words * pct(active) / 100)).toLocaleString('en-US') + ' of ' + active.words.toLocaleString('en-US') + ' words' : '') }),
+        h('div', { class: 'note', style: 'margin:0 0 4px', text: 'Last 7 days' }), dots,
+        h('p', { text: st.days ? st.days + (st.days === 1 ? ' good day in a row' : ' good days in a row') + (st.best > st.days ? ' · best ' + st.best : '') + ' · ' + st.week + ' of the last 7' : 'No run yet. One good day starts one.' }),
+        h('p', { class: 'note', text: 'A missed day does not erase what you built. The next day is simply the smallest version.' }));
+      if (cfg.reward.each) c.append(h('p', { class: 'note', text: 'Your reward after a good day: ' + cfg.reward.each }));
+      if (cfg.reward.book) c.append(h('p', { class: 'note', text: 'When you finish this book: ' + cfg.reward.book }));
+      if (!cfg.reward.each && !cfg.reward.book) c.append(h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Choose a reward', onclick: () => nav('reading', { sub: 'book', id: active.id }) })));
+      host.append(c);
+    }
     host.append(section('rd_plan', 'Next days', 'What each day would hold', () => {
       const f = R.forecast(active, parsed, iso, 14, cfg, true, ctx);
       return f.map(x => x.rest ? h('div', { class: 'hrow' }, h('span', { text: dayLabel(x.iso) }), h('span', { class: 'mute', text: 'rest' })) :
@@ -2458,11 +2488,16 @@ function renderAddBook(app) {
   const lang = h('select'); Object.keys(LANGS).forEach(k => lang.append(h('option', { value: k, text: LANGS[k] })));
   const box = h('textarea', { placeholder: 'Paste the text of the book here', style: 'min-height:140px' }), msg = h('p', { class: 'note' });
   if (old) { title.value = old.title; author.value = old.author || ''; lang.value = old.lang || 'en'; }
-  const file = h('input', { type: 'file', accept: '.txt,.md,.html,.htm,text/plain,text/html' });
+  const file = h('input', { type: 'file' });       // no filter on purpose: on iPhone a filter greys out files; any text file can be picked, the others get a clear message
   file.addEventListener('change', async () => {
     const f = file.files && file.files[0]; if (!f) return;
     if (/\.pdf$/i.test(f.name)) { msg.textContent = 'PDF files need the PDF reader piece, which is not installed yet. For now, save the book as a .txt file (or paste its text) and add that.'; return; }
-    let txt = await f.text(); if (/\.html?$/i.test(f.name)) txt = stripHtml(txt);
+    if (/\.(epub|mobi|azw3?|docx?|rtf|zip)$/i.test(f.name)) { msg.textContent = f.name + ' is not a plain text file. Save the book as .txt (or paste its text) and add that.'; return; }
+    if (f.size > 30 * 1024 * 1024) { msg.textContent = 'That file is too big to be a book in text form (' + Math.round(f.size / 1048576) + ' MB). Use the .txt version.'; return; }
+    msg.textContent = 'Reading ' + f.name + '…';
+    let txt = ''; try { txt = await f.text(); } catch (e) { msg.textContent = 'The phone could not open that file. If it is in OneDrive, open it there once so it downloads to the phone, then pick it again.'; return; }
+    if (/\.html?$/i.test(f.name)) txt = stripHtml(txt);
+    if (txt.length > 2000 && (txt.slice(0, 4000).match(/[\u0000-\u0008\u000e-\u001f\ufffd]/g) || []).length > 40) { msg.textContent = f.name + ' does not look like plain text.'; return; }
     box.value = txt; if (!title.value) title.value = f.name.replace(/\.[^.]+$/, ''); msg.textContent = 'Loaded ' + f.name + ' (' + R.countWords(txt).toLocaleString('en-US') + ' words). Check the title, then tap Add.';
   });
   const addBtn = h('button', { class: 'btn primary', text: old ? 'Add it again' : 'Add to my library', onclick: async () => {
@@ -2529,6 +2564,11 @@ function renderBookSettings(app, id) {
     const pr = h('input', { type: 'text', maxlength: '140' }); pr.value = c.prep != null ? c.prep : R.DEFAULTS.prep; pr.addEventListener('change', () => { c.prep = pr.value.trim().slice(0, 140); saveSettings(); toast('Saved.'); });
     out.push(h('label', { text: 'Set-up line' }), pr);
     return out;
+  }, false));
+  app.append(section('bk_rew', 'Progress and reward', 'The reward you choose yourself', () => {
+    const c = rd.cfg; c.reward = Object.assign({}, rcfg().reward, c.reward);
+    const one = (key, label, ph) => { const i = h('input', { type: 'text', maxlength: '120', placeholder: ph }); i.value = c.reward[key] || ''; i.addEventListener('change', () => { c.reward[key] = i.value.trim().slice(0, 120); saveSettings(); toast('Saved.'); }); return [h('label', { text: label }), i]; };
+    return [h('p', { class: 'note', text: 'A habit sticks when the end feels good. Pick something small and real that you only get after reading. It is yours to choose and change.' }), one('each', 'After a good day', 'For example: a coffee, a walk, a favourite song'), one('book', 'When I finish a book', 'For example: dinner out, a new notebook')];
   }, false));
   app.append(section('bk_lang', 'Language of the book', LANGS[b.lang || 'en'], () => [lang, h('p', { class: 'note', text: 'Used for the voice that reads aloud.' })], false));
   app.append(section('bk_audio', 'Audiobook', b.audio ? b.audio.names.length + ' file(s) on this device' : 'None added', () => audioSettings(b), false));
@@ -2654,8 +2694,8 @@ function renderReadSession(id) {
       R.recordSlot(log, iso, id, ses.slot, { status: st, mins: ses.mins, words, from: ch.from, to, mode: ses.mode, elapsed });
       if (ses.mode === 'read' && ses.slot !== 'night' && st !== 'partial' && elapsed >= 2 && elapsed >= ses.estMin * 0.4 && elapsed <= ses.estMin * 1.6) { rd.samples.push({ words, min: elapsed }); rd.samples = rd.samples.slice(-12); }
       b.pos = Math.max(b.pos || 0, to);
-      let msg = st === 'partial' ? 'Saved. You stopped where you marked.' : 'Done. A vote for: ' + idLine('read');
-      if (b.pos >= b.paras) { b.status = 'done'; b.finished = iso; const nx = rd.order.map(x => rd.books[x]).find(x => x && x.status === 'queued'); if (nx) { activateBook(nx.id); msg = 'You finished ' + b.title + '. Next: ' + nx.title + '.'; } else msg = 'You finished ' + b.title + '. Add the next book when you are ready.'; }
+      const cfgR = rcfg(); let msg = st === 'partial' ? 'Saved. You stopped where you marked.' : 'Done. A vote for: ' + idLine('read') + (cfgR.reward.each ? ' Now: ' + cfgR.reward.each : '');
+      if (b.pos >= b.paras) { b.status = 'done'; b.finished = iso; const nx = rd.order.map(x => rd.books[x]).find(x => x && x.status === 'queued'); if (nx) { activateBook(nx.id); msg = 'You finished ' + b.title + '. Next: ' + nx.title + '.' + (cfgR.reward.book ? ' Your reward: ' + cfgR.reward.book : ''); } else msg = 'You finished ' + b.title + '. Add the next book when you are ready.' + (cfgR.reward.book ? ' Your reward: ' + cfgR.reward.book : ''); }
       saveSettings(); readStop(); toast(msg); goTop('reading');
     };
     const stopHere = () => { if (ses.upTo == null || ses.upTo <= ch.from) { toast('Tap the last paragraph you read, then Stop here.'); return; } finish('partial'); };
@@ -2739,6 +2779,92 @@ function votesThisWeek() {                                   // finished habit s
   for (let i = 0; i < 7; i++) { const e = log[E.addDays(S.iso, -i)]; if (e && (e.status === 'done' || e.status === 'min')) reading++; }
   const rows = E.HABITS.map(hb => ({ habit: hb, title: E.HABIT_TITLE[hb], n: v[hb] })).concat([{ habit: 'read', title: 'Reading', n: reading }]);
   return { rows, total: rows.reduce((a, r) => a + r.n, 0) };
+}
+// ---- Habits scorecard (Atomic Habits): write down what you really do in a day, then mark each one helps / hurts / neutral ----
+const SC_WALK = [
+  'You wake up. What do you do first, before you think about it?',
+  'Before you leave the bedroom or the bathroom: is there anything you always do?',
+  'The first time you pick up your phone: what do you open or do?',
+  'Breakfast or coffee: what is the usual?',
+  'Getting ready to leave: what do you do on the way to the door?',
+  'The commute: what do you usually do?',
+  'Arriving at work, before you sit down: what happens?',
+  'The first ten minutes at your desk: what do you do?',
+  'Breaks during the day: what do you reach for?',
+  'Lunch: what is the usual?',
+  'Coming back home: what is the first thing you do?',
+  'The evening after dinner: where does the time go?',
+  'The last half hour before sleep: what do you do?'
+];
+const SC_MARK = { '+': 'Helps', '-': 'Hurts', '=': 'Neutral' };
+function scItems() { return S.settings.scorecard.items; }
+function scAdd(text, when) { text = String(text || '').trim().slice(0, 140); if (!text) return false; scItems().push({ id: 'h' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), text, mark: null, when: when || '' }); saveSettings(); return true; }
+function renderScorecard() {
+  const app = page('scorecard'), sc = S.settings.scorecard, items = sc.items, walk = S.scWalk;
+  app.append(h('h1', { class: 'menuttl', text: 'Habits scorecard' }));
+  app.append(h('div', { class: 'card' }, h('p', { text: 'Before you change anything, see what you already do. Walk through an ordinary day, write each thing you do without thinking, then mark it: does it help the person you want to be, hurt, or neither?' }),
+    h('p', { class: 'note', text: 'Judge a habit by where it leads over time, not by how it feels right now. This is only seeing. Nothing here asks you to fix anything today. Your list stays on this device.' })));
+  if (walk && walk.i < SC_WALK.length) {
+    const inp = h('input', { type: 'text', maxlength: '140', placeholder: 'What you do (short)' });
+    const next = () => { walk.i++; if (walk.i >= SC_WALK.length) { sc.walkDone = true; saveSettings(); S.scWalk = null; toast('Walk finished. Now mark each one.'); } render(); };
+    app.append(h('div', { class: 'card' }, h('div', { class: 'note', style: 'margin:0', text: 'Step ' + (walk.i + 1) + ' of ' + SC_WALK.length }), h('h3', { style: 'margin:6px 0', text: SC_WALK[walk.i] }), inp,
+      h('div', { class: 'row', style: 'margin-top:10px;gap:6px' }, h('button', { class: 'btn primary', text: 'Add and continue', onclick: () => { scAdd(inp.value, walk.i); next(); } }), h('button', { class: 'btn', text: 'Nothing here', onclick: next }),
+        h('button', { class: 'btn small', text: 'Stop for now', onclick: () => { S.scWalk = null; render(); } }))));
+  } else {
+    app.append(h('div', { class: 'card' }, h('h3', { text: 'Walk through your day' }), h('p', { class: 'note', text: SC_WALK.length + ' short questions, from waking up to bed. You can stop any time and come back.' }),
+      h('div', { class: 'row' }, h('button', { class: 'btn primary', text: items.length ? 'Walk again' : 'Start the walk', onclick: () => { S.scWalk = { i: 0 }; render(); } }))));
+  }
+  const addI = h('input', { type: 'text', maxlength: '140', placeholder: 'Something else you do' });
+  app.append(h('div', { class: 'card' }, h('label', { text: 'Add one yourself' }), addI, h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'btn', text: 'Add', onclick: () => { if (scAdd(addI.value)) render(); } }))));
+  const cnt = k => items.filter(x => x.mark === k).length, unmarked = items.filter(x => !x.mark).length;
+  app.append(section('sc_list', 'My list', items.length ? items.length + ' things · ' + unmarked + ' not marked yet' : 'Empty so far', () => {
+    if (!items.length) return [h('p', { class: 'note', text: 'Nothing yet. Start the walk above.' })];
+    return items.map(it => {
+      const row = h('div', { class: 'card', style: 'margin:8px 0' }), txt = h('div', { style: 'font-weight:600;margin-bottom:8px', text: it.text });
+      const marks = h('div', { class: 'row', style: 'gap:6px;flex-wrap:wrap' }, Object.keys(SC_MARK).map(k => h('button', { class: 'btn small' + (it.mark === k ? ' primary' : ''), 'aria-pressed': it.mark === k ? 'true' : 'false', text: (k === '-' ? '− ' : k === '+' ? '+ ' : '= ') + SC_MARK[k], onclick: () => { it.mark = it.mark === k ? null : k; saveSettings(); render(); } })));
+      const tools = h('div', { class: 'row', style: 'gap:6px;margin-top:8px' }, h('button', { class: 'btn small', text: 'Edit', onclick: () => {
+        const ei = h('input', { type: 'text', maxlength: '140' }); ei.value = it.text; row.textContent = '';
+        row.append(ei, h('div', { class: 'row', style: 'gap:6px;margin-top:8px' }, h('button', { class: 'btn small primary', text: 'Save', onclick: () => { const v = ei.value.trim().slice(0, 140); if (v) it.text = v; saveSettings(); render(); } }), h('button', { class: 'btn small', text: 'Cancel', onclick: () => render() })));
+      } }), h('button', { class: 'btn small', text: 'Remove', onclick: () => { sc.items = items.filter(x => x !== it); saveSettings(); render(); } }));
+      row.append(txt, marks, tools); return row;
+    });
+  }, false));
+  app.append(section('sc_sum', 'What I see', items.length ? cnt('+') + ' help · ' + cnt('-') + ' hurt · ' + cnt('=') + ' neutral' : 'Mark your list first', () => {
+    const out = [], list = k => items.filter(x => x.mark === k).map(x => h('li', { text: x.text }));
+    if (!items.some(x => x.mark)) return [h('p', { class: 'note', text: 'Mark a few items first.' })];
+    [['+', 'Helps'], ['-', 'Hurts'], ['=', 'Neutral']].forEach(a => { if (cnt(a[0])) out.push(h('h3', { text: a[1] + ' (' + cnt(a[0]) + ')' }), h('ul', null, list(a[0]))); });
+    out.push(h('p', { class: 'note', text: 'No action needed. When you are ready, the useful move is to pick one helpful habit and put a new tiny one right after it. A hurting habit is easier to change after you have seen it clearly.' }));
+    return out;
+  }, false));
+}
+// ---- Year review (Atomic Habits): a yearly look back in December, and an integrity report about six months later ----
+const YR_KINDS = {
+  annual: { title: 'Annual review', when: 'December', year: true, intro: 'Once a year, look back honestly. No grades. You are collecting what to keep, what to drop, and what the year taught you.', qs: [
+    ['well', 'What went well this year?'], ['badly', 'What did not go so well?'], ['taught', 'What did this year teach me?'], ['keep', 'What do I want to keep doing?'], ['stop', 'What will I stop, or do less of?'], ['identity', 'Who am I becoming, and what small habits vote for that?']] },
+  integrity: { title: 'Integrity report', when: 'about six months after the annual review (June)', year: true, intro: 'A mid-year check of your values against your days. It is a conversation with yourself, not a verdict.', qs: [
+    ['values', 'What are the core values that drive my life and work?'], ['living', 'How am I living and working with integrity right now?'], ['higher', 'Where could I hold a higher standard from here?']] }
+};
+function renderYearReview() {
+  const app = page('yearreview'), kind = (S.params || {}).kind === 'integrity' ? 'integrity' : 'annual', K = YR_KINDS[kind], yr = String(new Date(S.iso + 'T12:00:00').getFullYear()), store = S.settings.yearReview;
+  const key = kind + ':' + yr; store[key] = store[key] || { a: {} }; const rec = store[key];
+  app.append(h('h1', { class: 'menuttl', text: 'Year review' }));
+  app.append(h('div', { class: 'row', style: 'gap:6px;margin-bottom:8px' }, Object.keys(YR_KINDS).map(k => h('button', { class: 'btn small' + (k === kind ? ' primary' : ''), text: YR_KINDS[k].title, onclick: () => nav('yearreview', { kind: k }) }))));
+  app.append(h('div', { class: 'card' }, h('p', { text: K.intro }), h('p', { class: 'note', text: 'Best time: ' + K.when + '. Year: ' + yr + '. Your answers stay on this device and travel only in your own Backup.' })));
+  let facts = [];
+  try {
+    const rd = RD(), logDays = Object.keys(rd.log || {}), good = logDays.filter(d => R.good(rd.log[d])).length, fin = Object.keys(rd.books || {}).filter(id => rd.books[id].status === 'done').length, st = R.streak(rd.log, S.iso, rcfg());
+    facts.push('Reading: ' + good + ' good days, ' + fin + ' book' + (fin === 1 ? '' : 's') + ' finished, best run ' + st.best + ' days.');
+    const sc = S.settings.scorecard.items; if (sc.length) facts.push('Scorecard: ' + sc.filter(x => x.mark === '+').length + ' helps, ' + sc.filter(x => x.mark === '-').length + ' hurts, ' + sc.filter(x => x.mark === '=').length + ' neutral.');
+    const v = votesThisWeek(); if (v && v.total != null) facts.push('This week: ' + v.total + ' votes for the person you are becoming.');
+  } catch (e) {}
+  if (facts.length) app.append(section('yr_facts', 'What the app saw', 'Numbers you can look at while you write', () => facts.map(f => h('p', { text: f })), false));
+  K.qs.forEach(q => {
+    const ta = h('textarea', { style: 'min-height:96px', placeholder: 'Write here. Short is fine.' }); ta.value = rec.a[q[0]] || '';
+    ta.addEventListener('change', () => { rec.a[q[0]] = ta.value.slice(0, 3000); rec.t = S.iso; saveSettings(); toast('Saved.'); });
+    app.append(h('div', { class: 'card' }, h('label', { text: q[1] }), ta));
+  });
+  app.append(h('div', { class: 'row' }, h('button', { class: 'btn primary', text: 'Save', onclick: () => { saveSettings(); toast('Saved.'); } })));
+  app.append(h('p', { class: 'note', text: kind === 'annual' ? 'Next: the Integrity report, around June ' + (Number(yr) + 1) + '.' : 'Next annual review: December ' + yr + '.' }));
 }
 function renderHabits() {
   const app = page('habits'), props = proposals(), sum = E.habitSummary(S.hist, S.iso, S.settings.levels, S.settings.levelSince, S.settings.restricted);
@@ -2841,7 +2967,7 @@ function normaliseSettings() {
   const sv = S.settings;
   sv.rate = Number(sv.rate) || 1; sv.walkMin = Number(sv.walkMin) || 30;
   sv.ui = Object.assign({ open: {} }, sv.ui); sv.ui.open = sv.ui.open || {};
-  sv.levels = Object.assign({}, E.DEFAULTS.levels, sv.levels); sv.levelSince = Object.assign({}, sv.levelSince); sv.identity = Object.assign({}, sv.identity);
+  sv.levels = Object.assign({}, E.DEFAULTS.levels, sv.levels); sv.levelSince = Object.assign({}, sv.levelSince); sv.identity = Object.assign({}, sv.identity); sv.yearReview = Object.assign({}, sv.yearReview); sv.scorecard = Object.assign({ items: [], walkDone: false }, sv.scorecard); if (!Array.isArray(sv.scorecard.items)) sv.scorecard.items = [];
   if (sv.bibleVersion === 'NIV' && !sv.__v2) { sv.bibleVersion = 'NKJV'; } sv.__v2 = true;
 }
 function renderSettings() {
@@ -2913,7 +3039,7 @@ function renderVoice() {
 }
 function render() {
   if (!S.ready) return;
-  const views = { next: renderNext, home: renderHome, menu: renderMenu, eveplan: renderEvePlan, routine: renderRoutine, close: renderClose, recipe: renderRecipe, flow: S.flow.st.status === 'running' ? renderFlow : renderHome, done: renderDone, settings: renderSettings, checkin: renderCheckin, review: renderReview, habits: renderHabits, pulse: renderPulse, history: renderHistory, day: renderDay, reader: renderReader, reading: renderReading, learn: renderLearn, ask: renderAsk };
+  const views = { next: renderNext, home: renderHome, menu: renderMenu, eveplan: renderEvePlan, routine: renderRoutine, close: renderClose, recipe: renderRecipe, flow: S.flow.st.status === 'running' ? renderFlow : renderHome, done: renderDone, settings: renderSettings, checkin: renderCheckin, review: renderReview, habits: renderHabits, pulse: renderPulse, history: renderHistory, day: renderDay, reader: renderReader, reading: renderReading, scorecard: renderScorecard, yearreview: renderYearReview, learn: renderLearn, ask: renderAsk };
   if (window.__LIFEOS_FEED && S.view === 'home' && S.mode !== 'morning') S.view = 'next';          // Life Focus opens on Work; the Morning Flow tab brings the routine back
   (views[S.view] || renderHome)();
   const vh = $('#vhost'); if (vh) vh.style.display = ((S.view === 'flow' && S.flow.st.status === 'running') || (S.view === 'next' && S.nextCat !== 'num' && S.nextCat !== 'done') || S.view === 'learn') ? '' : 'none';   // the voice bar belongs to the running flow only
