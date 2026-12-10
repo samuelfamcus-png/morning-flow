@@ -1769,7 +1769,7 @@ function renderHome() {
   const d = S.day, st = S.flow.st, app = clearScreen(), hour = new Date().getHours();
   app.append(h('div', { class: 'topbar' }, h('div', { class: 'brand', text: window.__LIFEOS_FEED ? 'Life Focus' : 'LIFE OS' }), menuBtn()), appTabs('morning'), modeTabs());
   const hero = h('div', { class: 'hero' }); app.append(hero);
-  if (curMode() !== 'morning') { eveningHero(hero, curMode()); const nt0 = nextTaskBtn(); if (nt0) hero.append(nt0); return; }
+  if (curMode() !== 'morning') { eveningHero(hero, curMode()); const nt0 = nextTaskBtn(); if (nt0) hero.append(nt0); const rc0 = !window.__LIFEOS_FEED && homeReadingCard(); if (rc0) app.append(rc0); return; }
   if (E.isSabbath(Date.now()) || d.type === 'sabbath') {
     hero.append(h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: 'Sabbath rest' }), h('p', { class: 'sub', text: 'Worship, family and rest come first. Friday sunset to Saturday sunset.' }));
   } else if (st.status === 'idle') {
@@ -1783,6 +1783,7 @@ function renderHome() {
   } else {
     finishedHero(hero);
   }
+  const rc = !window.__LIFEOS_FEED && homeReadingCard(); if (rc) app.append(rc);
 }
 
 // ---------- MENU: everything else, collapsible: categories, then sub-categories ----------
@@ -1823,7 +1824,7 @@ function renderMenu() {
   }, false));
   if (!window.__LIFEOS_FEED) wrap.append(section('m_read', 'Reading', readingSummary(), () => [
     mrow('Today\'s reading', 'The next short session, by voice or audiobook too', () => nav('reading')),
-    mrow('Add a book', 'Paste text or pick a file; it stays on this device', () => nav('reading', { sub: 'add' }))], false));
+    mrow('Add a book', 'Pick a PDF or text file; it stays on this device', () => nav('reading', { sub: 'add' }))], true));
   wrap.append(section('m_eve', 'Evening', 'After work, bedtime, close the day', () => [mrow('After work', 'Plan tonight', () => nav('eveplan')), mrow('Bedtime routine', 'Short, screen-free ending', () => nav('routine', { kind: 'bed' })), mrow('Close the day', 'One minute, optional', () => nav('close'))], false));
   wrap.append(section('m_week', 'This week', 'Tap a day to look back at it', () => weekStrip(), false));
   wrap.append(section('m_prog', 'Habits & progress', 'Levels, history, check-in, review', () => [
@@ -2402,6 +2403,17 @@ function readingSummary() {
   return shortT(b.title) + ' · ' + (e && e.book === b.id && (e.status === 'done' || e.status === 'min') ? 'done today' : (b.mins || rcfg().startMin) + ' min today');
 }
 
+// A card for the Home screen: the next reading moment of today, one tap to start
+function homeReadingCard() {
+  const rd = RD(), b = rd.activeId && rd.books[rd.activeId]; if (!b || b.status === 'done') return null;
+  const cfg = rcfg(), iso = todayIso(), len = R.todayLength(b, rd.log, iso, cfg), today = R.entryOn(rd.log, b.id, iso), good = !!(today && R.good(today));
+  const order = ['commute', 'morning', 'night'], slot = order.find(s => !R.slotStatus(rd.log, b.id, iso, s) && s !== 'night') || 'commute';
+  const mins = R.slotLength(b, cfg, slot, len.rescue), mode = cfg.slotMode[slot];
+  return h('div', { class: 'card' }, h('div', { class: 'pill', text: good ? 'Reading counts today' : 'Reading' }), h('h3', { style: 'margin:6px 0', text: shortT(b.title) + ' · ' + pct(b) + '%' }),
+    h('p', { class: 'note', text: (good ? 'Today is done. More if you want: ' : 'Next: ') + SLOT_LABEL[slot] + ', ' + mins + ' min.' }),
+    h('div', { class: 'row', style: 'gap:6px' }, h('button', { class: 'btn primary', text: 'Start reading', onclick: () => nav('reading', { sub: 'session', id: b.id, slot, mode }) }), h('button', { class: 'btn', text: 'Open Reading', onclick: () => nav('reading') })));
+}
+
 // ---- the hub ----
 function renderReading() {
   const p = S.params || {};
@@ -2465,6 +2477,12 @@ function renderReading() {
       if (!cfg.reward.each && !cfg.reward.book) c.append(h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Choose a reward', onclick: () => nav('reading', { sub: 'book', id: active.id }) })));
       host.append(c);
     }
+    host.append(section('rd_chap', 'Chapters', parsed.chapters.length + ' found · read any one from its start', () => {
+      const here = R.chapterIndexAt(parsed, active.pos || 0);
+      if (!parsed.chapters.length) return [h('p', { class: 'note', text: 'No chapter titles were found in this book. The sessions still cut at paragraph ends.' })];
+      return parsed.chapters.map((c, i) => h('div', { class: 'hrow' }, h('div', null, h('div', { text: shortT(c.title) }), h('div', { class: 'note', style: 'margin:0', text: i < here ? 'read' : i === here ? 'you are here' : 'ahead' })),
+        h('button', { class: 'btn small', text: 'Read from here', onclick: () => { active.pos = c.p; saveSettings(); toast('Bookmark moved to ' + shortT(c.title) + '.'); nav('reading', { sub: 'session', id: active.id, slot: 'commute', mode: R.effectiveMode(cfg.slotMode.commute, ctx) }); } })));
+    }, false));
     host.append(section('rd_plan', 'Next days', 'What each day would hold', () => {
       const f = R.forecast(active, parsed, iso, 14, cfg, true, ctx);
       return f.map(x => x.rest ? h('div', { class: 'hrow' }, h('span', { text: dayLabel(x.iso) }), h('span', { class: 'mute', text: 'rest' })) :
