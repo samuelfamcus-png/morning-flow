@@ -207,7 +207,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
     restricted: true,     // gentle-movement mode until the user turns it off; never auto-cleared
     voice: true,
     readAloud: true,
-    rate: 1,
+    rate: 1, voiceGender: 'female',
     listenLang: 'en-US',
     autoAdvanceSec: 5,
     moreTimeMin: 2,
@@ -1420,26 +1420,56 @@ const Voice = {
   tts: null, dict: null, SR: null, synth: null, mode: 'none', listening: false, rec: null, wantNative: false, speaking: false, heard: '',
   target: null, fieldRec: null,                      // voice typing into a text box (separate from the step commands)
   paused: false, wantRec: false, el: null, cache: new Map(), recCtl: null, stream: null,
-  // natural voice: the same server voice as the Academy (/api/ai/speak, Gemini), cached so "Read again" costs nothing
-  async playServer(text, lang) {
-    lang = lang || 'en'; const ck = lang + '|' + text;
+  // one warm voice everywhere (steps, reading, answers): the server voice (Gemini, free), female or male, cached so "Read again" costs nothing
+  voiceKind() { return S.settings.voiceGender === 'male' ? 'male' : 'female'; },
+  async fetchServer(text, lang) {
+    lang = lang || 'en'; const vk = this.voiceKind(), ck = lang + '|' + vk + '|' + text;
     let url = this.cache.get(ck);
     if (!url) {
-      const r = await fetch('/api/ai/speak', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, lang }) });
+      const r = await fetch('/api/ceo/flow/speak', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, lang, voice: vk }) });
       if (!r.ok) throw new Error('voice ' + r.status);
       url = URL.createObjectURL(await r.blob()); this.cache.set(ck, url);
+      if (this.cache.size > 40) { const k = this.cache.keys().next().value; try { URL.revokeObjectURL(this.cache.get(k)); } catch (e) {} this.cache.delete(k); }
     }
+    return url;
+  },
+  async playUrl(url) {
     this.el = this.el || new Audio();               // one element for the whole session, so the phone lets it keep playing
     const a = this.el; a.src = url; a.playbackRate = Number(S.settings.rate) || 1;
     await new Promise((res, rej) => { a.onended = res; a.onerror = () => rej(new Error('audio')); a.onpause = res; a.play().catch(rej); });
   },
-  bestVoice() {                                      // when the server voice is unavailable: the nicest voice the phone has
-    const vs = (this.synth && this.synth.getVoices && this.synth.getVoices()) || [];
-    const en = vs.filter(v => /^en/i.test(v.lang));
-    const pref = [/natural|neural|online/i, /google (us|uk) english/i, /samantha|ava|allison|aria|jenny|serena|karen|daniel/i];
-    for (const re of pref) { const v = en.find(x => re.test(x.name)); if (v) return v; }
-    return en[0] || null;
+  async playServer(text, lang) { await this.playUrl(await this.fetchServer(text, lang)); },
+  splitSpeech(text, max) {                           // sentence-aware pieces, each under the server limit
+    const out = []; let cur = '';
+    String(text).replace(/\s+/g, ' ').trim().split(/(?<=[.!?…;:])\s+/).forEach(sn => {
+      while (sn.length > max) { if (cur) { out.push(cur); cur = ''; } out.push(sn.slice(0, max)); sn = sn.slice(max); }
+      if ((cur + ' ' + sn).trim().length > max) { out.push(cur); cur = sn; } else cur = (cur + ' ' + sn).trim();
+    });
+    if (cur) out.push(cur); return out;
   },
+  async speakLong(text, lang, next) {                // a long reading in the same voice; the next piece is fetched while this one plays
+    const parts = this.splitSpeech(text, 1200); if (!parts.length) return;
+    const nf = next ? this.splitSpeech(next, 1200)[0] : null; let pre = null;
+    this.speaking = true;
+    for (let i = 0; i < parts.length; i++) {
+      if (!this.speaking) return;
+      let url = pre ? await pre : null; pre = null;
+      if (!url) url = await this.fetchServer(parts[i], lang);
+      if (!this.speaking) return;
+      const ahead = i + 1 < parts.length ? parts[i + 1] : nf;
+      if (ahead) pre = this.fetchServer(ahead, lang).catch(() => null);
+      await this.playUrl(url);
+    }
+    this.speaking = false;
+  },
+  pickDevice(lang) {                                 // no server voice (the personal copy, or no free quota left): the nicest phone voice of the chosen kind
+    const vs = (this.synth && this.synth.getVoices && this.synth.getVoices()) || [];
+    const L = (lang || 'en').toLowerCase().slice(0, 2), mine = vs.filter(v => (v.lang || '').toLowerCase().indexOf(L) === 0);
+    const fem = /samantha|\bava\b|allison|aria|jenny|serena|karen|susan|zira|female|moira|tessa|amelie|audrey|julie|hortense|denise|siri/i, mal = /daniel|\balex\b|aaron|fred|\bguy\b|david|\bmark\b|james|oliver|arthur|thomas|nicolas|henri|paul|\bmale\b/i, nat = /natural|neural|online|enhanced|premium/i;
+    const ok = this.voiceKind() === 'male' ? (v => mal.test(v.name) && !fem.test(v.name)) : (v => fem.test(v.name) && !mal.test(v.name));
+    return mine.find(v => nat.test(v.name) && ok(v)) || mine.find(ok) || mine.find(v => nat.test(v.name)) || mine[0] || null;
+  },
+  bestVoice() { return this.pickDevice('en'); },
   recOK() { return !!(window.MediaRecorder && navigator.mediaDevices && navigator.mediaDevices.getUserMedia); },
   // record one phrase (stops after a pause in speech) and turn it into text with the server (same free route as the Academy)
   recordPhrase(o) {
@@ -1556,7 +1586,7 @@ const Voice = {
     if (this.wantRec) setTimeout(() => this.recLoop(), 300);
   },
   synthSay(text, lang) {
-    return new Promise(res => { if (!this.synth) return res(); this.synth.cancel(); const u = new SpeechSynthesisUtterance(text); const v = lang === 'es' ? null : this.bestVoice(); if (lang === 'es') u.lang = 'es-ES'; if (v) u.voice = v; u.rate = Number(S.settings.rate) || 1; u.onend = res; u.onerror = res; this.synth.speak(u); });
+    return new Promise(res => { if (!this.synth) return res(); this.synth.cancel(); const u = new SpeechSynthesisUtterance(text); const v = this.pickDevice(lang); if (lang === 'es') u.lang = 'es-ES'; if (v) u.voice = v; u.rate = Number(S.settings.rate) || 1; u.onend = res; u.onerror = res; this.synth.speak(u); });
   },
   async sayVerses(text, limit) {                 // long reading, verse by verse (each call stays under the 2,000-character limit)
     if (!text) return;
@@ -2821,13 +2851,17 @@ function audioSettings(b) {
 }
 
 // ---- the session ----
-async function speakPara(text, lang) {
+async function speakPara(text, lang, next) {
   const rate = Number(S.settings.rate) || 1;
   if (Voice.tts) { try { await Voice.tts.speak(String(text).slice(0, 1900), { rate, language: lang }); } catch (e) { if (e && e.code === 'not_granted') Voice.tts = null; else if (e && (e.code === 'viewer_stopped')) return; } if (Voice.tts) return; }
+  if (window.__LIFEOS_FEED && Voice.serverOK !== false) {         // Life Focus: the same warm voice as the steps
+    try { await Voice.speakLong(String(text), lang, next); return; }
+    catch (e) { Voice.speaking = false; if (!/audio/.test(String((e && e.message) || ''))) { Voice.serverOK = false; setTimeout(() => { Voice.serverOK = undefined; }, 120000); toast('The warm voice is not available right now. This phone\'s voice reads for a while.'); } }
+  }
   const synth = window.speechSynthesis; if (!synth) { toast('This device has no voice for reading aloud.'); throw new Error('novoice'); }
   await new Promise(res => {
     const u = new SpeechSynthesisUtterance(text); u.lang = LANG_TAG[lang] || 'en-US'; u.rate = rate;
-    const v = (synth.getVoices() || []).filter(x => (x.lang || '').toLowerCase().indexOf((lang || 'en').toLowerCase()) === 0).sort((a, b) => (/enhanced|premium|natural/i.test(b.name) ? 1 : 0) - (/enhanced|premium|natural/i.test(a.name) ? 1 : 0))[0];
+    const v = Voice.pickDevice(lang);
     if (v) u.voice = v; u.onend = res; u.onerror = res; synth.speak(u);
   });
 }
@@ -2872,7 +2906,7 @@ function renderReadSession(id) {
       try {
         for (let i = start; i < ch.to; i++) {
           if (ses.tok !== tok) return; ses.cursor = i; hi(i);
-          await speakPara(parsed.paras[i].t, ses.lang);
+          await speakPara(parsed.paras[i].t, ses.lang, i + 1 < ch.to ? parsed.paras[i + 1].t : null);
           if (ses.tok !== tok) return; ses.upTo = i + 1;
         }
         ses.playing = false; ses.cursor = null; ttsBtn.textContent = '▶ Read again'; status.textContent = 'That is today\'s session. Done.'; autoFinish();
@@ -3217,6 +3251,8 @@ function renderSettings() {
   const tog = (key, label) => h('button', { class: 'btn' + (s[key] ? ' sel' : ''), style: s[key] ? 'background:var(--accent);color:var(--accent-ink)' : '', text: label + ': ' + (s[key] ? 'on' : 'off'), onclick: () => { s[key] = !s[key]; saveSettings(); if (S.flow.st.status === 'idle') setupDay(); render(); } });
   if (window.__LIFEOS_FEED) {
     app.append(section('set_voice', 'Voice', null, () => [h('div', { class: 'row' }, tog('voice', 'Speak aloud')),
+      field('Voice (steps, reading and answers all use it)', sel('voiceGender', [['female', 'Female, warm'], ['male', 'Male, warm']])),
+      h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Hear this voice', onclick: () => sayLang('Good morning. This is how I will read to you.', 'en') })),
       field('Speaking speed', sel('rate', [['0.8', 'Slower'], ['1', 'Normal'], ['1.2', 'Faster']])),
       field('Listening language (commands work in English and Spanish)', sel('listenLang', [['en-US', 'English'], ['es-DO', 'Español (RD)']])),
       field('Name I answer to', (() => { const i = h('input', { type: 'text', placeholder: 'Focus' }); i.value = s.botName || ''; i.addEventListener('change', () => { s.botName = i.value.trim().slice(0, 20); saveSettings(); }); return i; })()),
@@ -3236,6 +3272,8 @@ function renderSettings() {
     field("Change today's passage (e.g. John 3)", (() => { const i = h('input', { type: 'text', placeholder: E.bibleRef(S.iso, s) }); i.value = (s.passageOverride && s.passageOverride[S.iso]) || ''; i.addEventListener('change', () => { s.passageOverride = s.passageOverride || {}; if (i.value.trim()) s.passageOverride[S.iso] = i.value.trim(); else delete s.passageOverride[S.iso]; saveSettings(); if (S.flow.st.status === 'idle') setupDay(); }); return i; })()),
     h('p', { class: 'note', text: 'Default plan: Proverbs by day of the month. The text on screen is the World English Bible (English) or Darby (French); your chosen version opens on Bible Gateway.' })], false));
   app.append(section('set_voice', 'Voice', null, () => [h('div', { class: 'row' }, tog('voice', 'Speak aloud'), tog('readAloud', 'Read each step aloud')),
+    field('Voice (this copy uses the best voice your phone has of that kind)', sel('voiceGender', [['female', 'Female'], ['male', 'Male']])),
+    h('div', { class: 'row' }, h('button', { class: 'btn small', text: 'Hear this voice', onclick: () => sayLang('Good morning. This is how I will read to you.', 'en') })),
     field('Speaking speed', sel('rate', [['0.8', 'Slower'], ['1', 'Normal'], ['1.2', 'Faster']])),
     field('Listening language (commands work in English and Spanish)', sel('listenLang', [['en-US', 'English'], ['es-DO', 'Español (RD)']])),
     h('p', { class: 'note', text: 'Say: next, more time, stay, pause, resume, skip, repeat, leaving, stop listening. Spanish: listo, más tiempo, espera, pausa, omitir, repite, me voy.' })], false));
