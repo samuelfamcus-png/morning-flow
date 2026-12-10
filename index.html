@@ -398,7 +398,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
         theme: 'Primary book: ' + title,
         learn: {
           title: 'Read: ' + title, min: 10, book: true,
-          lines: ['This book is already in the app. Tap Read now and the session opens where you stopped; it counts as your morning reading.'],
+          lines: ['This book is already in the app. It reads to you by itself, from where you stopped, and moves on when it ends. Say stay to cancel.'],
         },
         integrate: { title: 'Say it in your own words', min: 5, lines: ['In one sentence: what in this section would change how you set up your space or your routine?'], capture: { key: 'integrate', label: 'Your sentence' } },
         apply: { title: 'One tiny change', min: 5, lines: ['Choose one small change you can make today. Make the right action easier, or the wrong one harder. Write it down.'], capture: { key: 'apply', label: 'Today\'s tiny change' } },
@@ -881,7 +881,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
     morningMin: 3,
     nightMin: 60,                 // the night session is long and optional
     ttsWpm: 155,                  // words per minute of the phone's voice at 1x
-    slotMode: { morning: 'read', commute: 'audio', night: 'audio' },     // default way to take each moment: read | voice | audio
+    slotMode: { morning: 'audio', commute: 'audio', night: 'audio' },     // default way to take each moment: read | voice | audio
     reward: { each: '', book: '' },       // Sam's own reward: after each good day, and when a book is finished
     prep: 'Set up tonight: earbuds charged and the audiobook ready on the phone.',
     intent: {                     // implementation intention (time and place), editable
@@ -1614,7 +1614,9 @@ function handleEvents(ev, now) {
   for (const e of ev) {
     switch (e.type) {
       case 'awake': S.view = 'flow'; S.stack = []; needRender = true; save = true; requestWake(); if (Voice.listenKind() === 'native' && !window.claude) { Voice.wantNative = true; Voice.startNative(); } break;
-      case 'stepStart': S.view = 'flow'; needRender = true; save = true; beep(660, 160); speech.push(stepSpeech(e.step)); break;
+      case 'stepStart': S.view = 'flow'; save = true; beep(660, 160);
+        if (e.step.book && startBookStep(e.step)) { needRender = false; break; }                  // the book step reads itself: no button, no scrolling
+        needRender = true; speech.push(stepSpeech(e.step)); break;
       case 'timerEnd': beep(880, 450, 0.18); speech.push('Time.'); break;
       case 'countdown': needRender = true; save = true; beep(520, 120); speech.push('Next: ' + e.next.title + '. Say stay to cancel.'); break;
       case 'held': needRender = true; save = true; speech.push(e.extraMin ? 'Staying here. ' + e.extraMin + ' more minutes.' : 'Staying here.'); break;
@@ -1632,6 +1634,15 @@ function handleEvents(ev, now) {
   if (save) persist(S.iso);
   if (needRender) render();
   if (speech.length) say(speech.join(' '));
+}
+// The morning flow's book step opens the reading session on its own (the 5-second countdown before the step was the chance to cancel)
+function flowNext() { if (S.flow && S.flow.st.status === 'running' && S.flow.st.phase === 'step' && S.flow.step && S.flow.step.book) act('next'); }
+function startBookStep(step) {
+  const rd = RD(), b = rd.activeId && rd.books[rd.activeId]; if (!b || b.status === 'done' || window.__LIFEOS_NOBOOKAUTO) return false;
+  const cfg = rcfg(), au = !!(b.audio && b.audio.durs && b.audio.durs.length);
+  S.view = 'flow'; persist(S.iso);
+  nav('reading', { sub: 'session', id: b.id, slot: 'morning', mode: R.effectiveMode(cfg.slotMode.morning, { audio: au ? { total: 1 } : null }), from: 'flow' });
+  return true;
 }
 let wakeLock = null;
 async function requestWake() { try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
@@ -2708,13 +2719,13 @@ function renderReadSession(id) {
           await speakPara(parsed.paras[i].t, ses.lang);
           if (ses.tok !== tok) return; ses.upTo = i + 1;
         }
-        ses.playing = false; ses.cursor = null; ttsBtn.textContent = '▶ Read again'; status.textContent = 'That is today\'s session. Tap Done.';
+        ses.playing = false; ses.cursor = null; ttsBtn.textContent = '▶ Read again'; status.textContent = 'That is today\'s session. Done.'; autoFinish();
       } catch (e) { ses.playing = false; ttsBtn.textContent = '▶ Read to me'; status.textContent = 'The voice stopped: ' + String((e && e.message) || e).slice(0, 80); }
     });
     const rateRow = h('div', { class: 'row', style: 'gap:6px' }, [0.9, 1, 1.15, 1.3].map(r => h('button', { class: 'btn small', text: r + '×', onclick: () => { S.settings.rate = r; saveSettingsSoon(); toast('Speed ' + r + '×. Applies to the next paragraph.'); } })));
 
     // --- audiobook
-    let audioBox = null;
+    let audioBox = null, autoPlay = null;
     if (b.audio && ses.mode === 'audio') {
       const durs = b.audio.durs, total = durs.reduce((x, y) => x + y, 0), span = R.audioSpan(parsed, ch, b.audio.anchors, total);
       const el = new Audio(); el.preload = 'metadata'; ses.audioEl = el; let idx = -1;
@@ -2727,6 +2738,7 @@ function renderReadSession(id) {
       const gsec = () => R.startOf(durs, idx < 0 ? 0 : idx) + (el.currentTime || 0);
       const playBtn = h('button', { class: 'btn primary', text: '▶ Play today\'s part' });
       const info = h('div', { class: 'note', style: 'margin:0 0 6px', text: 'Today\'s part: ' + fmtT(span.start) + ' → ' + fmtT(span.end) + ' of the audiobook (about ' + Math.round((span.end - span.start) / 60) + ' min).' });
+      autoPlay = () => playBtn.click();
       playBtn.addEventListener('click', async () => {
         if (!el.paused && idx >= 0) { el.pause(); playBtn.textContent = '▶ Continue'; return; }
         if (idx < 0) { const loc = R.locate(durs, span.start); if (!(await loadTrack(loc.i, loc.t))) return; }
@@ -2735,7 +2747,7 @@ function renderReadSession(id) {
       el.addEventListener('timeupdate', () => {
         const g = gsec(); const pts = R.buildPoints(parsed.words, total, b.audio.anchors), w = R.wordAt(pts, g, parsed.words);
         let k = ch.from; while (k < ch.to - 1 && parsed.cum[k + 1] <= w) k++; ses.upTo = Math.max(ses.upTo || 0, k); hi(k);
-        if (g >= span.end - 0.5) { el.pause(); playBtn.textContent = '▶ Play again'; status.textContent = 'That is today\'s part. Tap Done.'; ses.upTo = ch.to; }
+        if (g >= span.end - 0.5) { el.pause(); playBtn.textContent = '▶ Play again'; status.textContent = 'That is today\'s part. Done.'; ses.upTo = ch.to; autoFinish(); }
       });
       el.addEventListener('ended', async () => { if (idx + 1 < durs.length) { await loadTrack(idx + 1, 0); try { await el.play(); } catch (e) {} } });
       const sync = h('button', { class: 'btn small', text: 'Sync: today\'s text starts here', onclick: () => { if (idx < 0) { toast('Start the audio first, scrub to where today\'s text begins, then tap Sync.'); return; } b.audio.anchors = R.addAnchor(b.audio.anchors, parsed.cum[ch.from], gsec()); saveSettings(); toast('Synced. The next days line up better.'); } });
@@ -2743,6 +2755,8 @@ function renderReadSession(id) {
     } else if (ses.mode === 'audio') host.append(h('p', { class: 'note', text: 'No audiobook is attached to this book yet. Add it in Edit.' }));
 
     // --- finishing
+    let autoDone = false;
+    const autoFinish = () => { if (autoDone) return; autoDone = true; setTimeout(() => { if (S.rdSession === ses) finish('done'); }, 900); };   // the voice or the audio reached the end of today's part: count it and move on by itself
     const finish = status2 => {
       const log = rd.log, elapsed = Math.round((Date.now() - ses.start) / 6000) / 10;
       stopTts(); if (ses.audioEl) { try { ses.audioEl.pause(); } catch (e) {} }
@@ -2754,15 +2768,19 @@ function renderReadSession(id) {
       b.pos = Math.max(b.pos || 0, to);
       const cfgR = rcfg(); let msg = st === 'partial' ? 'Saved. You stopped where you marked.' : 'Done. A vote for: ' + idLine('read') + (cfgR.reward.each ? ' Now: ' + cfgR.reward.each : '');
       if (b.pos >= b.paras) { b.status = 'done'; b.finished = iso; const nx = rd.order.map(x => rd.books[x]).find(x => x && x.status === 'queued'); if (nx) { activateBook(nx.id); msg = 'You finished ' + b.title + '. Next: ' + nx.title + '.' + (cfgR.reward.book ? ' Your reward: ' + cfgR.reward.book : ''); } else msg = 'You finished ' + b.title + '. Add the next book when you are ready.' + (cfgR.reward.book ? ' Your reward: ' + cfgR.reward.book : ''); }
-      saveSettings(); readStop(); toast(msg); if (p.from === 'flow') back(); else goTop('reading');
+      saveSettings(); readStop(); toast(msg);
+      if (p.from === 'flow') { back(); if (st !== 'partial' && typeof flowNext === 'function') setTimeout(flowNext, 300); } else goTop('reading');   // inside the morning flow, finishing moves straight on to the next step
     };
     const stopHere = () => { if (ses.upTo == null || ses.upTo <= ch.from) { toast('Tap the last paragraph you read, then Stop here.'); return; } finish('partial'); };
     bar.append(status);
     if (ses.mode === 'voice') bar.append(h('div', { class: 'row', style: 'gap:6px' }, ttsBtn), rateRow);
     if (audioBox) bar.append(audioBox);
     if (ses.mode === 'read') bar.append(h('p', { class: 'note', style: 'margin:0 0 6px', text: 'Read at your pace. Tap a paragraph to mark where you stopped.' }));
-    bar.append(h('div', { class: 'row', style: 'margin-top:8px;gap:6px' }, h('button', { class: 'btn primary', text: 'Done', onclick: () => finish('done') }), h('button', { class: 'btn', text: 'Stop here', onclick: stopHere }),
+    bar.append(h('div', { class: 'row', style: 'margin-top:8px;gap:6px' }, h('button', { class: 'btn primary', text: 'Done', onclick: () => finish('done') }), h('button', { class: 'btn', text: 'Stop here', onclick: stopHere }), h('button', { class: 'btn', text: 'Not now', onclick: () => { stopTts(); if (ses.audioEl) { try { ses.audioEl.pause(); } catch (e) {} } readStop(); back(); } }),
       ['read', 'voice', 'audio'].filter(m => m !== ses.mode && (m !== 'audio' || b.audio)).map(m => h('button', { class: 'btn small', text: m === 'read' ? 'Read myself' : m === 'voice' ? 'Voice' : 'Audiobook', onclick: () => nav('reading', { sub: 'session', id, slot, mode: m }) }))));
+    // hands-free: the voice or the audiobook starts by itself (the tap that opened this screen, or the countdown in the morning flow, was the go-ahead).
+    // If the phone refuses to start sound without a tap, the Play button is right there.
+    if (!window.__LIFEOS_NOAUTO) setTimeout(() => { if (S.rdSession !== ses) return; if (ses.mode === 'voice') ttsBtn.click(); else if (ses.mode === 'audio' && autoPlay) autoPlay(); }, 350);
   });
 }
 
