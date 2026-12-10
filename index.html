@@ -150,6 +150,18 @@ body{background:radial-gradient(1100px 560px at 50% -8%,#17222e 0%,var(--bg) 62%
 .routeopt.sel{border-color:var(--accent);background:rgba(110,231,183,.08)}.routeopt.off{opacity:.6}.routeopt .m{color:var(--mute);font-size:14px;margin-top:3px}
 .rstep{font-size:24px;line-height:1.45;margin:8px 0 14px}
 ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
+.say{background:rgba(255,255,255,.05);border-left:3px solid var(--accent);border-radius:0 14px 14px 0;padding:14px 16px;margin:12px 0;font-size:22px;line-height:1.5;color:var(--ink)}
+.fbody .title.sm{font-size:30px}
+.chat{display:flex;flex-direction:column;gap:10px;padding:4px 0 24px}
+.msg{max-width:90%;padding:10px 14px;border-radius:16px;font-size:17px;line-height:1.45;white-space:pre-wrap}
+.msg.me{align-self:flex-end;background:#1d3b52;color:#eaf2f8}
+.msg.ai{align-self:flex-start;background:rgba(255,255,255,.07);color:#dfe5ee}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.askbar{position:sticky;bottom:calc(10px + env(safe-area-inset-bottom));background:var(--bg);padding-top:10px}
+/* ---- reading ---- */
+.rd{margin:8px 0 150px}.rd p{font-size:21px;line-height:1.7;margin:0 0 16px;padding:2px 6px;border-radius:8px}
+.rd p.rdh{font-weight:700;color:var(--accent);margin-top:22px}.rd p.cur{background:#12271f}.rd p.stop{border-left:3px solid var(--warn)}
+.rdbar{position:fixed;left:0;right:0;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:10px 16px calc(12px + env(safe-area-inset-bottom));max-width:640px;margin:0 auto;z-index:20}
 </style>
 </head>
 <body>
@@ -828,6 +840,286 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
 
 </script>
 <script>
+/* LIFE OS — Reading engine.
+   Pure logic (no DOM, no network): parse a book into paragraphs, cut the next reading session at a natural stopping point,
+   size it from the reader's own speed, grow it with the habit-ladder rules, forecast the finish, and map text to audiobook time.
+   Rules come from the Atomic Habits ladder already in engine.js (5 good days of 7 -> propose one step up; never miss twice; the person accepts). */
+(function (root) {
+  'use strict';
+
+  const pad = n => String(n).padStart(2, '0');
+  const isoOf = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  const parseIso = iso => { const [y, m, d] = iso.split('-').map(Number); return new Date(y, m - 1, d); };
+  const addDays = (iso, n) => { const d = parseIso(iso); d.setDate(d.getDate() + n); return isoOf(d); };
+  const wdOf = iso => parseIso(iso).getDay();
+
+  const DEFAULTS = {
+    startMin: 15,                 // first session length (Sam, 10 Dec 2026)
+    capMin: 30,                   // ceiling until Sam raises it
+    minDay: 5,                    // "never miss twice": the smallest version of a session
+    floorMin: 10,                 // a shrink never goes below this
+    rule: { kind: 'minutes', value: 1 },   // growth per qualifying week: +1 min (about 7 %) or { kind: 'percent', value: 10 }
+    restDays: [6],                // Saturday = rest (Sabbath); a rest day is neither a good day nor a miss
+    wpm: 230,                     // reading speed until measured
+  };
+  const WPM_MIN = 120, WPM_MAX = 450;
+
+  const countWords = s => { const m = String(s).match(/\S+/g); return m ? m.length : 0; };
+
+  // ---------- parsing ----------
+  // A heading is a short line such as "Chapter 3", "Part II", "Introduction", "Prologue". A lone number is handled separately (see parseBook).
+  function isHeading(b) {
+    if (b.length > 90 || countWords(b) > 12) return false;
+    if (/^(chapter|cap[ií]tulo|chapitre|cap\.)\s+(\d+|[ivxlc]+)\b/i.test(b)) return true;
+    if (/^(part|parte|partie)\s+(\d+|[ivxlc]+|one|two|three|four|five|six|seven|uno|dos|tres|cuatro|cinco|un|deux|trois)\b/i.test(b) && !/[.!?]$/.test(b)) return true;
+    if (/^(prologue|pr[oó]logo|introduction|introducci[oó]n|epilogue|ep[ií]logo|conclusion|conclusi[oó]n|preface|prefacio|pr[eé]face)\b/i.test(b) && countWords(b) <= 8 && !/[.!?]$/.test(b)) return true;
+    return false;
+  }
+  const isTitleLine = l => !!l && countWords(l) <= 12 && l.length <= 90 && !/[.!?,;]$/.test(l) && /^[A-ZÀ-Ý]/.test(l);
+
+  function splitSentences(s) {
+    const m = s.match(/[^.!?…]+[.!?…]+["”»')\]]*\s*|[^.!?…]+$/g);
+    return m ? m.map(x => x.trim()).filter(Boolean) : [s];
+  }
+  function chopLong(text, maxWords) {          // a very long paragraph becomes pieces of at most ~maxWords, cut at sentence ends
+    if (countWords(text) <= maxWords) return [text];
+    const out = []; let cur = [], w = 0;
+    for (const s of splitSentences(text)) {
+      const sw = countWords(s);
+      if (w > 0 && w + sw > maxWords) { out.push(cur.join(' ')); cur = []; w = 0; }
+      cur.push(s); w += sw;
+    }
+    if (cur.length) out.push(cur.join(' '));
+    return out;
+  }
+
+  // Raw text -> blocks. Handles blank-line paragraphs (normal text) and hard-wrapped extractions (PDF) where
+  // a paragraph ends on a short line that finishes a sentence.
+  function toBlocks(raw) {
+    let t = String(raw).replace(/\r\n?/g, '\n').replace(/ /g, ' ').replace(/[ \t]+/g, ' ').replace(/\f/g, '\n\n');
+    t = t.replace(/^[ ]+|[ ]+$/gm, '');
+    const blank = t.split(/\n[ ]*\n+/).map(s => s.trim()).filter(Boolean);
+    const maxLen = blank.reduce((a, b) => Math.max(a, b.length), 0);
+    if (blank.length > 20 && maxLen < 5000) return blank.map(b => b.replace(/\n+/g, ' ').replace(/(\w)- (?=[a-zà-ÿ])/g, '$1'));
+    // hard-wrapped
+    const raw0 = t.split('\n').map(s => s.trim()).filter(Boolean), lines = []; let nextNum = 1;
+    raw0.forEach((l, i) => {                                       // bare numbers are page numbers, unless it is the next chapter number followed by a title line
+      if (/^\d{1,4}$/.test(l)) { if (Number(l) === nextNum && isTitleLine(raw0[i + 1])) { lines.push('\u0001' + l); nextNum++; } return; }
+      lines.push(l);
+    });
+    if (!lines.length) return [];
+    const lens = lines.map(l => l.length).sort((a, b) => a - b);
+    const typical = lens[Math.floor(lens.length * 0.85)] || 80, avg = lens.reduce((a, b) => a + b, 0) / lens.length;
+    if (avg > 140) return lines;                                 // every line is already a paragraph
+    const blocks = []; let cur = '';
+    let titleNext = false;
+    lines.forEach((l, i) => {
+      if (l.charAt(0) === '\u0001') { if (cur) { blocks.push(cur); cur = ''; } blocks.push('Chapter ' + l.slice(1)); titleNext = true; return; }
+      if (titleNext) { blocks.push(l); titleNext = false; return; }
+      cur = cur ? (/-$/.test(cur) && /^[a-zà-ÿ]/.test(l) ? cur.slice(0, -1) + l : cur + ' ' + l) : l;
+      const endsSentence = /[.!?…:]["”»')\]]*$/.test(l), shortLine = l.length < typical * 0.72;
+      const isHead = isHeading(l);
+      if ((endsSentence && shortLine) || isHead || (l.length < 40 && !/[,;]$/.test(l) && /^[A-ZÀ-Ý0-9]/.test(l) && !endsSentence && i + 1 < lines.length && /^[A-ZÀ-Ý]/.test(lines[i + 1]) && cur.length === l.length)) { blocks.push(cur); cur = ''; }
+    });
+    if (cur) blocks.push(cur);
+    return blocks;
+  }
+
+  // A parsed book: { paras:[{t,w,h?}], chapters:[{title,p}], cum:[words before paragraph i ... total], words }
+  function parseBook(raw, opts) {
+    opts = opts || {};
+    const maxPara = opts.maxParaWords || 180;
+    const paras = [], chapters = []; let nextNum = 1;
+    const blocks = toBlocks(raw);
+    for (let i = 0; i < blocks.length; i++) {
+      let b = blocks[i].trim(); if (!b) continue;
+      const w = countWords(b);
+      let heading = isHeading(b);
+      if (!heading && /^\d{1,2}$/.test(b) && Number(b) === nextNum && isTitleLine((blocks[i + 1] || '').trim())) { b = 'Chapter ' + b; heading = true; }
+      if (/^chapter \d+$/i.test(b)) nextNum = Number(b.split(' ')[1]) + 1;
+      if (heading) {
+        let title = b, p = paras.length;
+        paras.push({ t: b, w, h: true });
+        const nx = (blocks[i + 1] || '').trim();                  // a short title line right after "Chapter 3" belongs to the heading
+        if (nx && countWords(nx) <= 12 && nx.length <= 80 && !/[.!?]$/.test(nx) && !isHeading(nx)) { paras.push({ t: nx, w: countWords(nx), h: true }); title += ' · ' + nx; i++; }
+        chapters.push({ title, p });
+        continue;
+      }
+      chopLong(b, maxPara).forEach(piece => paras.push({ t: piece, w: countWords(piece) }));
+    }
+    const cum = [0]; paras.forEach(p => cum.push(cum[cum.length - 1] + p.w));
+    // a table of contents lists many headings in a few lines: keep only headings that open at least 400 words of text
+    const real = chapters.filter((c, i) => { const nx = chapters[i + 1]; return !nx || cum[nx.p] - cum[c.p] >= 400; });
+    return { paras, chapters: real, cum, words: cum[cum.length - 1] };
+  }
+
+  const chapterIndexAt = (book, p) => { let k = -1; for (let i = 0; i < book.chapters.length; i++) { if (book.chapters[i].p <= p) k = i; else break; } return k; };
+  const chapterTitleAt = (book, p) => { const k = chapterIndexAt(book, p); return k >= 0 ? book.chapters[k].title : ''; };
+
+  // ---------- cutting a session ----------
+  // The next session starts at paragraph `from` and holds about `target` words. It ends on a paragraph end, snaps to a chapter end
+  // when that is close, never ends on a bare heading, and never goes past the end of the book.
+  function chunkAt(book, from, target) {
+    const P = book.paras, n = P.length;
+    if (from >= n) return { from: n, to: n, words: 0, end: true };
+    target = Math.max(40, target || 300);
+    let to = from, words = 0;
+    while (to < n) {
+      const w = P[to].w;
+      if (to > from && words >= target) break;
+      if (to > from && words + w > target) { if (words + w - target <= target - words) { words += w; to++; } break; }
+      words += w; to++;
+    }
+    const chStarts = book.chapters.map(c => c.p).filter(p => p > from);
+    const inside = chStarts.find(p => p < to);                   // a chapter starts inside this session
+    if (inside !== undefined && book.cum[inside] - book.cum[from] >= target * 0.6) to = inside;   // stop right before it
+    else {
+      const ahead = chStarts.find(p => p >= to);                 // the next chapter start
+      if (ahead !== undefined && book.cum[ahead] - book.cum[from] <= target * 1.2) to = ahead;     // finish the chapter if it is close
+    }
+    while (to - 1 > from && P[to - 1].h && !(to - 1 === from)) to--;                               // never end on a bare heading
+    if (to <= from) to = from + 1;
+    words = book.cum[to] - book.cum[from];
+    return { from, to, words, end: to >= n, startsChapter: book.chapters.some(c => c.p === from), endsChapter: to >= n || book.chapters.some(c => c.p === to), chapter: chapterTitleAt(book, from) };
+  }
+
+  // Where reading should start: the first real heading (skips the copyright page and the contents list); 0 when there is none
+  const firstReadable = book => (book.chapters.length ? book.chapters[0].p : 0);
+
+  // ---------- reading speed ----------
+  // samples: [{words, min}] from sessions read with the eyes. Median of the last 5, clamped; null when there is too little to say.
+  function measureWpm(samples) {
+    const ok = (samples || []).filter(s => s && s.min >= 2 && s.words >= 100).map(s => s.words / s.min).slice(-5).sort((a, b) => a - b);
+    if (!ok.length) return null;
+    const m = ok.length % 2 ? ok[(ok.length - 1) / 2] : (ok[ok.length / 2 - 1] + ok[ok.length / 2]) / 2;
+    return Math.max(WPM_MIN, Math.min(WPM_MAX, Math.round(m)));
+  }
+
+  // ---------- length, growth, never miss twice ----------
+  const nextLength = (cur, rule, cap) => {
+    rule = rule || DEFAULTS.rule; cap = cap || DEFAULTS.capMin;
+    const raw = rule.kind === 'percent' ? Math.max(cur + 1, Math.round(cur * (1 + rule.value / 100))) : cur + (rule.value || 1);
+    return Math.min(cap, raw);
+  };
+  const isRest = (iso, restDays) => (restDays || DEFAULTS.restDays).includes(wdOf(iso));
+  const entryOn = (log, bookId, iso) => { const e = log && log[iso]; return e && e.book === bookId ? e : null; };
+  const good = e => !!e && (e.status === 'done' || e.status === 'min');
+  const showedUp = e => !!e && (e.status === 'done' || e.status === 'min' || e.status === 'partial');
+
+  // The last day before `iso` that was a reading day (not a rest day)
+  function lastReadingDay(iso, restDays) { for (let i = 1; i <= 7; i++) { const d = addDays(iso, -i); if (!isRest(d, restDays)) return d; } return null; }
+
+  // What today's session is: the book's current length, or the smallest version if yesterday's reading day was missed (never miss twice).
+  function todayLength(book, log, iso, cfg) {
+    cfg = Object.assign({}, DEFAULTS, cfg);
+    const mins = book.mins || cfg.startMin;
+    const startedOn = book.startedOn || iso;
+    const last = lastReadingDay(iso, cfg.restDays);
+    if (last && last >= startedOn && !showedUp(entryOn(log, book.id, last))) return { mins: Math.min(mins, cfg.minDay), full: mins, rescue: true, why: 'Yesterday slipped. Today is the smallest version. Never miss twice.' };
+    return { mins, full: mins, rescue: false };
+  }
+
+  // A growth or shrink PROPOSAL; nothing changes until the person accepts.
+  function proposal(book, log, iso, cfg) {
+    cfg = Object.assign({}, DEFAULTS, cfg);
+    const cur = book.mins || cfg.startMin, since = book.lenSince || book.startedOn || iso;
+    let goodDays = 0, missed = 0, counted = 0;
+    for (let i = 0; i < 7; i++) {                                 // the 7 days up to today
+      const d = addDays(iso, -i); if (d < since || isRest(d, cfg.restDays)) continue;
+      const e = entryOn(log, book.id, d);
+      if (good(e)) goodDays++;
+      if (d !== iso) { counted++; if (!showedUp(e)) missed++; }
+    }
+    if (cur < cfg.capMin && goodDays >= 5) return { dir: 'up', from: cur, to: nextLength(cur, cfg.rule, cfg.capMin), goodDays };
+    if (cur > cfg.floorMin && counted >= 5 && missed >= 3) return { dir: 'down', from: cur, to: Math.max(cfg.floorMin, cur - 1), missed };
+    return null;
+  }
+
+  // ---------- today and the forecast ----------
+  function sessionFor(book, parsed, log, iso, cfg) {
+    cfg = Object.assign({}, DEFAULTS, cfg);
+    const len = todayLength(book, log, iso, cfg), wpm = book.wpm || cfg.wpm;
+    const ch = chunkAt(parsed, book.pos || 0, len.mins * wpm);
+    return Object.assign({}, ch, { mins: len.mins, full: len.full, rescue: len.rescue, why: len.why || '', wpm, iso, readMin: Math.max(1, Math.round(ch.words / wpm)) });
+  }
+
+  // The next `days` days from the bookmark. If `grow`, assumes a qualifying week lifts the length by the rule each 7 reading days.
+  function forecast(book, parsed, startIso, days, cfg, grow) {
+    cfg = Object.assign({}, DEFAULTS, cfg);
+    const wpm = book.wpm || cfg.wpm; let mins = book.mins || cfg.startMin, pos = book.pos || 0, readDays = 0;
+    const out = []; let finish = null;
+    for (let i = 0; i < days && pos < parsed.paras.length; i++) {
+      const iso = addDays(startIso, i);
+      if (isRest(iso, cfg.restDays)) { out.push({ iso, rest: true }); continue; }
+      const ch = chunkAt(parsed, pos, mins * wpm);
+      out.push({ iso, mins, from: ch.from, to: ch.to, words: ch.words, chapter: ch.chapter, startsChapter: ch.startsChapter, endsChapter: ch.endsChapter, end: ch.end });
+      pos = ch.to; readDays++;
+      if (grow && readDays % 6 === 0) mins = nextLength(mins, cfg.rule, cfg.capMin);
+    }
+    return out;
+  }
+  // Finish date if the person keeps showing up (growing by the rule). Caps at 800 days.
+  function finishDate(book, parsed, startIso, cfg, grow) {
+    cfg = Object.assign({}, DEFAULTS, cfg);
+    const wpm = book.wpm || cfg.wpm; let mins = book.mins || cfg.startMin, pos = book.pos || 0, readDays = 0, iso = startIso, sessions = 0;
+    for (let i = 0; i < 800; i++) {
+      if (pos >= parsed.paras.length) return { iso: addDays(iso, -1), sessions, days: i };
+      if (!isRest(iso, cfg.restDays)) { pos = chunkAt(parsed, pos, mins * wpm).to; sessions++; readDays++; if (grow && readDays % 6 === 0) mins = nextLength(mins, cfg.rule, cfg.capMin); }
+      iso = addDays(iso, 1);
+    }
+    return null;
+  }
+
+  // ---------- audiobook <-> text ----------
+  // Anchors tie a word offset in the book to a second in the audiobook. Between anchors the map is linear; the ends default to
+  // (0 words = 0 s) and (all words = all seconds) unless an anchor says otherwise. Narration runs slower than eyes, and audiobooks
+  // skip front matter, so the person adds anchors ("this chapter starts here") and every Sync makes the map better.
+  function buildPoints(totalWords, totalSec, anchors) {
+    const u = (anchors || []).filter(a => a && isFinite(a.w) && isFinite(a.s) && a.w >= 0 && a.s >= 0).sort((a, b) => a.w - b.w);
+    const pts = [];
+    u.forEach(a => { if (!pts.length || (a.w > pts[pts.length - 1].w && a.s > pts[pts.length - 1].s)) pts.push({ w: a.w, s: a.s }); });
+    if (!pts.length || (pts[0].w > 0 && pts[0].s > 0)) pts.unshift({ w: 0, s: 0 });
+    const last = pts[pts.length - 1];
+    if (last.w < totalWords && last.s < totalSec) pts.push({ w: totalWords, s: totalSec });
+    return pts;
+  }
+  function lerpSeg(pts, x, kx, ky) {
+    let i = 0; while (i < pts.length - 2 && x > pts[i + 1][kx]) i++;
+    const a = pts[i], b = pts[i + 1] || pts[i];
+    if (!b || b[kx] === a[kx]) return a[ky];
+    return a[ky] + (x - a[kx]) * (b[ky] - a[ky]) / (b[kx] - a[kx]);
+  }
+  const timeAt = (pts, w, totalSec) => Math.max(0, Math.min(totalSec, lerpSeg(pts, w, 'w', 's')));
+  const wordAt = (pts, s, totalWords) => Math.max(0, Math.min(totalWords, lerpSeg(pts, s, 's', 'w')));
+  // The audio span of a session: seconds in the whole (concatenated) audiobook
+  function audioSpan(parsed, chunk, anchors, totalSec) {
+    const pts = buildPoints(parsed.words, totalSec, anchors);
+    return { start: timeAt(pts, parsed.cum[chunk.from], totalSec), end: timeAt(pts, parsed.cum[chunk.to], totalSec) };
+  }
+  // Which file and where in it, for several audio files played back to back
+  function locate(durs, s) {
+    let acc = 0;
+    for (let i = 0; i < durs.length; i++) { if (s < acc + durs[i] || i === durs.length - 1) return { i, t: Math.max(0, Math.min(durs[i], s - acc)) }; acc += durs[i]; }
+    return { i: 0, t: 0 };
+  }
+  const startOf = (durs, i) => durs.slice(0, i).reduce((a, b) => a + b, 0);
+  // One audio file per chapter: tie each chapter's first word to its file's start second
+  function chapterAnchors(parsed, durs) {
+    if (!durs || durs.length < 3 || durs.length !== parsed.chapters.length) return [];
+    return parsed.chapters.map((c, i) => ({ w: parsed.cum[c.p], s: startOf(durs, i) }));
+  }
+  // "Sync": the person scrubbed to where today's text begins; keep the anchor (replacing a close one)
+  function addAnchor(anchors, w, s) {
+    const a = (anchors || []).filter(x => Math.abs(x.w - w) > 40);
+    a.push({ w: Math.round(w), s: Math.round(s * 10) / 10 }); a.sort((p, q) => p.w - q.w); return a;
+  }
+
+  const api = { DEFAULTS, countWords, parseBook, chunkAt, firstReadable, chapterTitleAt, chapterIndexAt, measureWpm, nextLength, todayLength, proposal, sessionFor, forecast, finishDate, buildPoints, timeAt, wordAt, audioSpan, locate, startOf, chapterAnchors, addAnchor, isRest, lastReadingDay, entryOn, good, showedUp, addDays, isoOf, parseIso };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.LifeReading = api;
+})(typeof self !== 'undefined' ? self : this);
+
+</script>
+<script>
 (function () {
 'use strict';
 const E = LifeEngine;
@@ -958,12 +1250,13 @@ const Voice = {
   target: null, fieldRec: null,                      // voice typing into a text box (separate from the step commands)
   paused: false, wantRec: false, el: null, cache: new Map(), recCtl: null, stream: null,
   // natural voice: the same server voice as the Academy (/api/ai/speak, Gemini), cached so "Read again" costs nothing
-  async playServer(text) {
-    let url = this.cache.get(text);
+  async playServer(text, lang) {
+    lang = lang || 'en'; const ck = lang + '|' + text;
+    let url = this.cache.get(ck);
     if (!url) {
-      const r = await fetch('/api/ai/speak', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, lang: 'en' }) });
+      const r = await fetch('/api/ai/speak', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text, lang }) });
       if (!r.ok) throw new Error('voice ' + r.status);
-      url = URL.createObjectURL(await r.blob()); this.cache.set(text, url);
+      url = URL.createObjectURL(await r.blob()); this.cache.set(ck, url);
     }
     this.el = this.el || new Audio();               // one element for the whole session, so the phone lets it keep playing
     const a = this.el; a.src = url; a.playbackRate = Number(S.settings.rate) || 1;
@@ -1067,7 +1360,8 @@ const Voice = {
     }
   },
   listenKind() { if (this.dict) return 'dict'; if (this.SR) return 'native'; if (this.recOK()) return 'rec'; return 'none'; },
-  async say(text) {
+  async say(text, lang) {
+    lang = lang || 'en';
     if (!S.settings.voice || !text) return;
     text = String(text).slice(0, 1900);
     if (this.target) this.stopField();             // never let the microphone hear the app speaking
@@ -1076,12 +1370,12 @@ const Voice = {
     if (this.recCtl) { this.recCtl.stop(); this.recCtl = null; }
     this.speaking = true;
     try {
-      if (this.tts) await this.tts.speak(text, { rate: Number(S.settings.rate) || 1, language: 'en' });
+      if (this.tts) await this.tts.speak(text, { rate: Number(S.settings.rate) || 1, language: lang });
       else if (window.__LIFEOS_FEED && this.serverOK !== false) {
-        try { await this.playServer(text); }
-        catch (e) { if (this.speaking === false) return; if (!/audio/.test(String(e && e.message))) this.serverOK = false; setTimeout(() => { this.serverOK = undefined; }, 120000); await this.synthSay(text); }
+        try { await this.playServer(text, lang); }
+        catch (e) { if (this.speaking === false) return; if (!/audio/.test(String(e && e.message))) this.serverOK = false; setTimeout(() => { this.serverOK = undefined; }, 120000); await this.synthSay(text, lang); }
       }
-      else if (this.synth) await new Promise(res => { this.synth.cancel(); const u = new SpeechSynthesisUtterance(text); u.rate = Number(S.settings.rate) || 1; u.onend = res; u.onerror = res; this.synth.speak(u); });
+      else if (this.synth) await new Promise(res => { this.synth.cancel(); const u = new SpeechSynthesisUtterance(text); if (lang === 'es') u.lang = 'es-ES'; u.rate = Number(S.settings.rate) || 1; u.onend = res; u.onerror = res; this.synth.speak(u); });
     } catch (e) {
       if (e && e.code === 'not_granted') this.tts = null;
       else if (!(e && (e.code === 'viewer_stopped' || e.code === 'busy' || e.code === 'rate_limited')) && this.synth) { try { this.synth.cancel(); const u = new SpeechSynthesisUtterance(text); u.rate = Number(S.settings.rate) || 1; this.synth.speak(u); } catch (x) {} }
@@ -1090,8 +1384,8 @@ const Voice = {
     if (this.wantNative) setTimeout(() => this.startNative(), 300);
     if (this.wantRec) setTimeout(() => this.recLoop(), 300);
   },
-  synthSay(text) {
-    return new Promise(res => { if (!this.synth) return res(); this.synth.cancel(); const u = new SpeechSynthesisUtterance(text); const v = this.bestVoice(); if (v) u.voice = v; u.rate = Number(S.settings.rate) || 1; u.onend = res; u.onerror = res; this.synth.speak(u); });
+  synthSay(text, lang) {
+    return new Promise(res => { if (!this.synth) return res(); this.synth.cancel(); const u = new SpeechSynthesisUtterance(text); const v = lang === 'es' ? null : this.bestVoice(); if (lang === 'es') u.lang = 'es-ES'; if (v) u.voice = v; u.rate = Number(S.settings.rate) || 1; u.onend = res; u.onerror = res; this.synth.speak(u); });
   },
   async sayVerses(text, limit) {                 // long reading, verse by verse (each call stays under the 2,000-character limit)
     if (!text) return;
@@ -1151,7 +1445,7 @@ function withMic(ta, id, label) {
   return h('div', { class: 'micwrap' }, ta, b);
 }
 
-function botName() { return (S.settings.botName || 'CEO').trim() || 'CEO'; }
+function botName() { return (S.settings.botName || 'Focus').trim() || 'Focus'; }
 function parseTaskCommand(text) {
   const t = ' ' + String(text || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[.,!?¿¡'’]/g, '').replace(/\s+/g, ' ').trim() + ' ';
   const has = re => re.test(t);
@@ -1172,6 +1466,17 @@ function wakeHeard(text) {
 }
 function handleHeard(text) {
   Voice.heard = text; renderVoice();
+  if (S.view === 'learn' && S.learnCtl) {
+    const lc = S.learnCtl;
+    if (Voice.paused) { if (wakeHeard(text)) { Voice.paused = false; renderVoice(); say('Back. I am listening.'); } return; }
+    const pc = parseTaskCommand(text);
+    if (!pc) { toast('Heard: "' + text + '". Say next, previous, read again, pause, or done.'); return; }
+    if (pc.cmd === 'stoplisten') { Voice.toggle(); return; }
+    if (pc.cmd === 'pause') { Voice.stopSpeech(); Voice.paused = true; renderVoice(); return; }
+    if (pc.cmd === 'done') { Voice.stopSpeech(); back(); return; }
+    const m = { previous: lc.prev, next: lc.next, skip: lc.next, repeat: lc.read }[pc.cmd]; if (m) m();
+    return;
+  }
   if (S.view === 'next' && S.taskCtl) {
     const c = S.taskCtl;
     if (Voice.paused) {
@@ -1256,7 +1561,7 @@ const TITLES = { next: 'Next task', evening: 'After work', close: 'Close the day
 // inner screens: Back on the left, the menu button on the right
 function page(active, withBack) {
   const app = clearScreen(), ceoRoot = window.__LIFEOS_FEED && active === 'next' && !S.stack.length;
-  app.append(h('div', { class: 'topbar' }, ceoRoot ? h('div', { class: 'brand', text: 'CEO' }) : h('button', { class: 'backbtn', text: '← ' + (typeof withBack === 'string' ? withBack : 'Back'), onclick: back }), h('div', { class: 'ttl', text: TITLES[active] || '' }), menuBtn()));
+  app.append(h('div', { class: 'topbar' }, ceoRoot ? h('div', { class: 'brand', text: 'Life Focus' }) : h('button', { class: 'backbtn', text: '← ' + (typeof withBack === 'string' ? withBack : 'Back'), onclick: back }), h('div', { class: 'ttl', text: TITLES[active] || '' }), menuBtn()));
   return app;
 }
 // a collapsible card; the body is only built when first opened, and the open/closed choice is remembered
@@ -1351,9 +1656,16 @@ function finishedHero(hero) {
   hero.append(h('div', { class: 'fsub', style: 'margin-top:18px' }, h('button', { class: 'ghost', text: 'Read it again', onclick: () => nav('reader', { iso: S.iso, idx: 0 }) }), again, h('button', { class: 'ghost', text: 'Evening check-in', onclick: () => nav('checkin') })));
   const nt = nextTaskBtn(); if (nt) hero.append(nt);
 }
+// Life Focus keeps the morning flow and the work together: two tabs at the top level
+function appTabs(active) {
+  if (!window.__LIFEOS_FEED) return document.createComment('');
+  return h('div', { class: 'nav', style: 'margin:0 0 8px' },
+    h('button', { class: active === 'morning' ? 'on' : '', text: 'Morning Flow', onclick: () => { Voice.stopSpeech(); S.mode = 'morning'; goTop('home'); } }),
+    h('button', { class: active === 'work' ? 'on' : '', text: 'Work', onclick: () => { Voice.stopSpeech(); S.mode = 'work'; goTop('next'); } }));
+}
 function renderHome() {
   const d = S.day, st = S.flow.st, app = clearScreen(), hour = new Date().getHours();
-  app.append(h('div', { class: 'topbar' }, h('div', { class: 'brand', text: 'LIFE OS' }), menuBtn()), modeTabs());
+  app.append(h('div', { class: 'topbar' }, h('div', { class: 'brand', text: window.__LIFEOS_FEED ? 'Life Focus' : 'LIFE OS' }), menuBtn()), appTabs('morning'), modeTabs());
   const hero = h('div', { class: 'hero' }); app.append(hero);
   if (curMode() !== 'morning') { eveningHero(hero, curMode()); const nt0 = nextTaskBtn(); if (nt0) hero.append(nt0); return; }
   if (E.isSabbath(Date.now()) || d.type === 'sabbath') {
@@ -1384,7 +1696,7 @@ function renderMenu() {
   app.append(h('div', { class: 'topbar' }, h('button', { class: 'backbtn', text: '✕ Close', onclick: back }), h('div', { class: 'ttl', text: '' }), h('span', { style: 'width:46px;flex:none' })));
   app.append(h('h1', { class: 'menuttl', text: 'Menu' }));
   const wrap = h('div', { class: 'menu' }); app.append(wrap);
-  if (window.__LIFEOS_FEED) { wrap.append(planSection(), mrow('Settings', 'Voice, name and daily focus', () => nav('settings')), mrow('Sign out', 'Use another account', () => { fetch('/api/staff/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {}).then(() => { S.feedAuth = false; S.status = Object.assign({}, S.status, { plan: null }); S.stack = []; S.view = 'next'; render(); }); })); return; }
+  if (window.__LIFEOS_FEED && S.mode !== 'morning') { wrap.append(planSection(), mrow('Settings', 'Voice, name and daily focus', () => nav('settings')), mrow('Sign out', 'Use another account', () => { fetch('/api/staff/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {}).then(() => { S.feedAuth = false; S.status = Object.assign({}, S.status, { plan: null }); S.stack = []; S.view = 'next'; render(); }); })); return; }
   const sg = suggestionCards();
   if (window.__LIFEOS_FEED) wrap.append(planSection());
   if (sg.length) wrap.append(section('m_sug', 'Suggested changes', 'You decide; nothing changes by itself', () => sg, true));
@@ -1407,6 +1719,9 @@ function renderMenu() {
     if (!S.settings.walkConfirmed && d.type === 'weekday') out.push(section('m_walk', 'Confirm one number', 'Walk time is an assumption', () => [h('p', { text: 'Walk time is set to ' + S.settings.walkMin + ' minutes as an assumption. Measure the real walk from home to work and set it in Settings, so "leave by" is right.' }), h('button', { class: 'btn small', text: 'Open Settings', onclick: () => nav('settings') })], false));
     return out;
   }, false));
+  if (!window.__LIFEOS_FEED) wrap.append(section('m_read', 'Reading', readingSummary(), () => [
+    mrow('Today\'s reading', 'The next short session, by voice or audiobook too', () => nav('reading')),
+    mrow('Add a book', 'Paste text or pick a file; it stays on this device', () => nav('reading', { sub: 'add' }))], false));
   wrap.append(section('m_eve', 'Evening', 'After work, bedtime, close the day', () => [mrow('After work', 'Plan tonight', () => nav('eveplan')), mrow('Bedtime routine', 'Short, screen-free ending', () => nav('routine', { kind: 'bed' })), mrow('Close the day', 'One minute, optional', () => nav('close'))], false));
   wrap.append(section('m_week', 'This week', 'Tap a day to look back at it', () => weekStrip(), false));
   wrap.append(section('m_prog', 'Habits & progress', 'Levels, history, check-in, review', () => [
@@ -1467,7 +1782,7 @@ function signInCard() {
     } catch (e) { msg.textContent = 'No connection. Try again.'; }
   };
   pw.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
-  return h('div', { class: 'hero' }, h('div', { class: 'eyebrow', text: 'CEO' }), h('h1', { text: 'Sign in' }), h('p', { class: 'sub', text: 'Use your administrator account.' }),
+  return h('div', { class: 'hero' }, h('div', { class: 'eyebrow', text: 'Life Focus' }), h('h1', { text: 'Sign in' }), h('p', { class: 'sub', text: 'Use your administrator account.' }),
     h('div', { style: 'width:min(320px,88%);display:flex;flex-direction:column;gap:10px;margin-top:10px' }, u, pw, h('button', { class: 'awake', style: 'margin-top:8px;min-height:64px;font-size:20px', text: 'Sign in', onclick: go }), msg));
 }
 // LIFE OS: a day has a stopping point. A few tasks, then "enough". Part of the day stays free on purpose.
@@ -1511,6 +1826,7 @@ function copyAnswers(cats) {
 }
 function renderNext() {
   const app = page('next', true), pl = S.status && S.status.plan, cats = planCats();
+  if (!S.stack.length) app.append(appTabs('work'));
   if (S.feedAuth === false && !pl) { app.append(signInCard()); return; }
   if (!pl || !pl.sprint) { app.append(h('div', { class: 'hero' }, h('h1', { text: 'Nothing planned' }), h('p', { class: 'sub', text: 'No active plan for today.' }))); return; }
   if (E.isSabbath(Date.now())) { app.append(h('div', { class: 'hero' }, h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: 'Sabbath rest' }), h('p', { class: 'sub', text: 'No tasks until sunset on Saturday. Worship, family and rest come first.' }))); return; }
@@ -1586,10 +1902,10 @@ function renderNext() {
   else if (skipped) body.append(h('p', { class: 'note', text: 'Skipped earlier. Here again.' }));
   S.tiny = S.tiny || {};
   if (t.ref.tiny && (S.tiny[t.k] || skipN >= 2)) body.append(h('p', { class: 'note', style: 'color:var(--accent)', text: 'Start with just this: ' + t.ref.tiny }));
-  const links = [];
-  if (t.link) links.push(h('a', { class: 'link', href: t.link, target: '_blank', rel: 'noopener', text: 'Open it' }));
-  const cl = caseLink(t.label); if (cl) links.push(h('a', { class: 'link', href: cl, target: '_blank', rel: 'noopener', text: 'Open the case' }));
-  if (links.length) body.append(h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 4px' }, links));
+  S.taskCtx = { title: parts.title, lines: parts.lines, why: t.ref.why || '', tiny: t.ref.tiny || '', answer: t.ref.answer || '', category: cat.label };
+  const helps = (t.ref.learn || []).map(d => h('button', { class: 'btn small', text: 'Learn: ' + d.title, onclick: () => { Voice.stopSpeech(); nav('learn', { deck: d.id }); } }));
+  helps.push(h('button', { class: 'btn small', text: 'Ask ' + botName(), onclick: () => { Voice.stopSpeech(); openAsk({ task: S.taskCtx, deck: ((t.ref.learn || [])[0] || {}).id || '' }, 'ask', true); } }));
+  body.append(h('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 4px' }, helps));
   body.append(h('label', { for: 'taskans', text: 'Your answer' }), withMic(box, 'taskans', 'Tap to speak your answer'), saved);
   const nav3 = h('div', { class: 'fnav' },
     h('button', { class: 'fside', text: '‹ Previous', disabled: cat.open.length < 2, onclick: doMove.bind(null, -1) }),
@@ -1601,6 +1917,111 @@ function renderNext() {
   app.append(h('div', { class: 'fstage' }, body, h('div', { class: 'factions' }, nav3, sub)));
   // like a morning step: read the new task aloud when the voice is on
   if (S.settings.voice && S.spoken !== t.k) { S.spoken = t.k; say(taskSpeech(parts, cat, idx)); }
+}
+// ---------- LEARN: training as cards, read along ----------
+function isEs(t) { return /[¿¡áéíóúñ]/i.test(t) && !/\b(the|you|your|they|them|and)\b/i.test(t); }
+function sayLang(t, lang) { if (!S.settings.voice) { S.settings.voice = true; saveSettings(); renderVoice(); } unlockAudio(); return Voice.say(t, lang || (isEs(t) ? 'es' : 'en')); }
+function readCard(c) {
+  const lead = [c.h].concat(c.lines || []).join('. ');
+  if (c.lang === 'es') return sayLang(lead + (c.say ? '. ' + c.say : ''), 'es');
+  return sayLang(lead, 'en').then(() => (c.say ? sayLang(c.say, 'es') : null));
+}
+function learnTopbar(title, onBack) { return h('div', { class: 'topbar' }, h('button', { class: 'backbtn', text: '‹ Back', onclick: () => { Voice.stopSpeech(); onBack ? onBack() : back(); } }), h('div', { class: 'ttl', text: title }), menuBtn()); }
+function renderLearn() {
+  const app = clearScreen(), p = S.params || {};
+  S.learnCtl = null;
+  if (p.deck) return learnDeckView(app, p);
+  app.append(learnTopbar('Learn'), h('h1', { class: 'menuttl', text: 'Learn' }), h('p', { class: 'note', text: 'Short cards, one at a time. Each is read to you, with the Spanish words to say out loud.' }));
+  const host = h('div', { class: 'menu' }); app.append(host);
+  const draw = decks => {
+    if (S.view !== 'learn' || (S.params || {}).deck) return;
+    host.textContent = '';
+    ['Field', 'Places', 'Academy'].forEach(g => {
+      const ds = decks.filter(d => d.group === g); if (!ds.length) return;
+      host.append(h('p', { class: 'group', style: 'margin:14px 0 4px', text: g === 'Field' ? 'Field basics' : g === 'Places' ? 'Each type of place' : 'Sales Academy (Spanish)' }));
+      ds.forEach(d => host.append(mrow(d.title, d.sub, () => nav('learn', { deck: d.id }))));
+    });
+  };
+  if (S.learnList) return draw(S.learnList);
+  host.append(h('p', { class: 'note', text: 'Loading…' }));
+  fetch('/api/ceo/flow/learn', { credentials: 'same-origin' }).then(r => r.json()).then(j => { if (!j.ok) throw 0; S.learnList = j.decks; draw(j.decks); }).catch(() => { host.textContent = ''; host.append(h('p', { class: 'note', text: S.feedAuth === false ? 'Sign in first.' : 'Could not load the cards. Try again in a moment.' })); });
+}
+function learnDeckView(app, p) {
+  S.deckCache = S.deckCache || {}; S.learnI = S.learnI || {};
+  const d = S.deckCache[p.deck];
+  app.append(learnTopbar(d ? d.title : 'Learn'));
+  if (!d) {
+    app.append(h('p', { class: 'note', text: 'Loading…' }));
+    fetch('/api/ceo/flow/learn?id=' + encodeURIComponent(p.deck), { credentials: 'same-origin' }).then(r => r.json()).then(j => { if (!j.ok) throw 0; S.deckCache[p.deck] = j.deck; if (S.view === 'learn') render(); }).catch(() => toast('Could not load this deck.'));
+    return;
+  }
+  const n = d.cards.length, i = Math.max(0, Math.min(S.learnI[p.deck] || 0, n - 1)), c = d.cards[i];
+  const go = k => { Voice.stopSpeech(); const j = i + k; if (j >= n) { back(); return; } S.learnI[p.deck] = Math.max(0, j); render(); window.scrollTo(0, 0); };
+  const read = () => readCard(c);
+  S.learnCtl = { next: () => go(1), prev: () => go(-1), read };
+  const dots = h('div', { class: 'fdots' }); d.cards.forEach((_, k) => dots.append(h('span', { class: 'dot ' + (k === i ? 'cur ' : k < i ? 'done' : '') })));
+  app.append(dots);
+  const body = h('div', { class: 'fbody' });
+  body.style.paddingBottom = '150px';
+  body.append(h('div', { class: 'group', text: c.tag + ' · ' + (i + 1) + ' of ' + n }), h('h1', { class: 'title sm', text: c.h }));
+  if ((c.lines || []).length) body.append(h('div', { class: 'lines' }, c.lines.map(x => h('p', { text: x }))));
+  if (c.say) body.append(h('div', { class: 'say', text: '«' + c.say + '»' }), h('p', { class: 'note', text: 'Say it slowly. Your own words are fine if they keep the same meaning.' }));
+  const cur = { h: c.h, lines: c.lines, say: c.say };
+  const sub = h('div', { class: 'fsub' }, h('button', { class: 'ghost', text: 'Read again', onclick: read }),
+    h('button', { class: 'ghost', text: 'Ask about this', onclick: () => { Voice.stopSpeech(); openAsk({ task: S.taskCtx || {}, card: cur, deck: p.deck }, 'ask', true); } }));
+  if (/^case:/.test(p.deck)) sub.append(h('button', { class: 'ghost', text: 'Practice this visit', onclick: () => { Voice.stopSpeech(); openAsk({ task: S.taskCtx || {}, card: cur, deck: p.deck }, 'rehearse', true); } }));
+  app.append(h('div', { class: 'fstage' }, body, h('div', { class: 'factions' },
+    h('div', { class: 'fnav' }, h('button', { class: 'fside', text: '‹ Previous', disabled: i === 0, onclick: () => go(-1) }), h('button', { class: 'fmain', text: i === n - 1 ? 'Finish' : 'Next', onclick: () => go(1) })), sub)));
+  const key = p.deck + '#' + i;
+  if (S.settings.voice && S.learnSpoken !== key) { S.learnSpoken = key; read(); }
+}
+// ---------- ASK: the assistant, with the whole context ----------
+function openAsk(ctx, mode, fresh) {
+  const a = S.ask;
+  if (!a || fresh || a.mode !== mode) S.ask = { msgs: [], mode, busy: false, ctx };
+  else a.ctx = Object.assign({}, a.ctx, ctx);
+  nav('ask');
+}
+function askSend(text) {
+  const a = S.ask; if (!a || a.busy) return;
+  text = String(text || '').trim();
+  if (a.mode !== 'rehearse' && !text) return;
+  if (text) a.msgs.push({ role: 'sam', text });
+  a.busy = true; render();
+  const hist = a.msgs.slice(0, text ? -1 : undefined).map(m => ({ role: m.role, text: m.text }));
+  fetch('/api/ceo/flow/assist', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: text, mode: a.mode, task: a.ctx.task || {}, card: a.ctx.card || {}, deck: a.ctx.deck || '', history: hist }) })
+    .then(r => r.json().catch(() => ({})).then(j => ({ r, j }))).then(({ r, j }) => {
+      const reply = j.reply || j.error || (r.status === 401 ? 'Sign in first, then ask again.' : 'Something went wrong. Try again.');
+      a.msgs.push({ role: 'ai', text: reply }); a.busy = false;
+      if (S.view === 'ask') { render(); if (S.settings.voice) sayLang(reply, a.mode === 'rehearse' && isEs(reply) ? 'es' : undefined); }
+    }).catch(() => { a.msgs.push({ role: 'ai', text: 'I could not reach the server. Check the signal and try again.' }); a.busy = false; if (S.view === 'ask') render(); });
+}
+function renderAsk() {
+  const a = S.ask || (S.ask = { msgs: [], mode: 'ask', busy: false, ctx: { task: S.taskCtx || {} } }), app = clearScreen();
+  const rehearse = a.mode === 'rehearse';
+  app.append(learnTopbar(rehearse ? 'Practice' : 'Ask ' + botName()));
+  const chat = h('div', { class: 'chat' }); app.append(chat);
+  if (!a.msgs.length) {
+    const ctxTitle = (a.ctx.card && a.ctx.card.h) || (a.ctx.task && a.ctx.task.title) || '';
+    chat.append(h('p', { class: 'note', text: rehearse ? 'I play the person you are visiting. Answer out loud or type. Say "stop" when you want feedback.' : 'Ask me anything about this task, a card, or what to say. I know your plan, your answers and the rules.' + (ctxTitle ? ' Right now: ' + ctxTitle + '.' : '') }));
+    if (!rehearse) {
+      const qs = ['Explain this to me simply', 'What exactly do I say?', 'What if they say no?', 'Why this task?', 'I am stuck. Help me start'];
+      chat.append(h('div', { class: 'chips' }, qs.map(q => h('button', { class: 'ghost', text: q, onclick: () => askSend(q) }))));
+      if (/^case:/.test(a.ctx.deck || '')) chat.append(h('button', { class: 'btn small', text: 'Practice this visit', onclick: () => { S.ask = { msgs: [], mode: 'rehearse', busy: false, ctx: a.ctx }; render(); askSend(''); } }));
+    } else if (!a.busy) chat.append(h('button', { class: 'btn small', text: 'Start', onclick: () => askSend('') }));
+  }
+  a.msgs.forEach(m => chat.append(h('div', { class: 'msg ' + (m.role === 'sam' ? 'me' : 'ai') }, h('span', { text: m.text }), m.role === 'ai' ? h('button', { class: 'ghost', style: 'display:block;margin-top:6px;min-height:0;padding:2px 6px', text: 'Read', onclick: () => sayLang(m.text, rehearse && isEs(m.text) ? 'es' : undefined) }) : null)));
+  if (a.busy) chat.append(h('div', { class: 'msg ai', text: 'Thinking…' }));
+  const box = h('textarea', { id: 'askbox', rows: '2', placeholder: rehearse ? 'Say or type your line' : 'Type or tap the mic' });
+  const send = () => { const v = box.value; box.value = ''; askSend(v); };
+  box.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } });
+  const bar = h('div', { class: 'askbar' }, withMic(box, 'askbox', 'Tap to speak'), h('div', { class: 'row', style: 'margin-top:8px' },
+    h('button', { class: 'btn small', text: 'Send', disabled: a.busy, onclick: send }),
+    rehearse ? h('button', { class: 'btn small', text: 'Stop and get feedback', disabled: a.busy, onclick: () => askSend('stop') }) : null,
+    h('button', { class: 'ghost', text: 'New chat', onclick: () => { Voice.stopSpeech(); S.ask = { msgs: [], mode: 'ask', busy: false, ctx: a.ctx }; render(); } })));
+  app.append(bar);
+  if (a.msgs.length) setTimeout(() => window.scrollTo(0, document.body.scrollHeight), 30);
 }
 function planSection() {
   const pl = S.status && S.status.plan;
@@ -1615,8 +2036,10 @@ function planSection() {
     const tm = (pl.tomorrow || []).filter(x => x.kind !== 'holiday');
     if (tm.length) out.push(section('m_ceo_tom', 'Tomorrow', tm.length + ' items', () => tm.map(x => h('div', { class: 'planrow', style: 'cursor:default' }, h('span', { class: 't', text: x.time || '' }), h('div', null, h('div', { text: x.label })))), false));
     if ((pl.upcoming || []).length) out.push(section('m_ceo_up', 'Coming up', 'the next days', () => pl.upcoming.map(d => h('div', null, h('p', { class: 'group', text: d.weekday + ' ' + d.date.slice(5) }), d.items.map(x => h('p', { class: 'note', text: (x.time ? x.time + ' · ' : '') + x.label })))), false));
-    const L = pl.links || [], lk = [['field_log', 'Open the field log'], ['presentation', 'Open the presentation'], ['printables', 'Open the printables'], ['training', 'Open the field training']].filter(p => L[p[0]]);
-    lk.forEach(p => out.push(h('a', { class: 'link', href: L[p[0]], text: p[1] })));
+    const L = pl.links || [];
+    out.push(mrow('Learn', 'Training cards, read to you', () => nav('learn')), mrow('Ask ' + botName(), 'Questions, practice a visit, get unstuck', () => openAsk({ task: S.taskCtx || {} }, 'ask', true)));
+    if (L.field_log) out.push(h('p', { class: 'note', style: 'margin:8px 0 2px', text: 'Your visit notes live in the field log. It saves only on this phone.' }), h('a', { class: 'link', href: L.field_log, text: 'Field log' }));
+    if (L.printables) out.push(h('p', { class: 'note', style: 'margin:8px 0 2px', text: 'Flyers and cards to print.' }), h('a', { class: 'link', href: L.printables, text: 'Printables' }));
     out.push(h('a', { class: 'link', href: L.plan || '/ceo', text: 'Open the full CEO plan' }));
     return out;
   }, false);
@@ -1776,6 +2199,363 @@ function renderRecipe() {
   app.append(h('p', { class: 'note', text: E.RECIPE_FOOTER + ' Picking a recipe does not mark a meal eaten.' }));
 }
 
+// ---------- READING: books, today's session, voice, audiobook (logic lives in reading.js) ----------
+// Book text and audio files stay on THIS device only (IndexedDB): they are copyrighted and never go in a backup, a repo or a public build.
+// What travels with Backup is small: the library list, bookmarks, session lengths, the log, audio anchors.
+const R = LifeReading;
+TITLES.reading = 'Reading';
+function RD() {
+  const sv = S.settings;
+  if (!sv.reading) sv.reading = { v: 1, order: [], activeId: null, books: {}, log: {}, samples: [], cfg: { rule: { kind: 'minutes', value: 1 }, capMin: 30, restDays: [6], startMin: 15 } };
+  return sv.reading;
+}
+const rcfg = () => Object.assign({}, R.DEFAULTS, RD().cfg);
+const rdWpm = () => R.measureWpm(RD().samples) || R.DEFAULTS.wpm;
+const shortT = t => { t = String(t || ''); return t.length > 44 ? t.slice(0, 42) + '…' : t; };
+const LANGS = { en: 'English', es: 'Español', fr: 'Français' };
+const LANG_TAG = { en: 'en-US', es: 'es-ES', fr: 'fr-FR' };
+
+// ---- device storage (IndexedDB) ----
+const Lib = {
+  p: null,
+  open() {
+    if (this.p) return this.p;
+    this.p = new Promise(res => {
+      try {
+        const rq = indexedDB.open('lifeos-reading', 1);
+        rq.onupgradeneeded = () => { const d = rq.result; d.createObjectStore('books'); d.createObjectStore('audio'); };
+        rq.onsuccess = () => res(rq.result); rq.onerror = () => res(null); rq.onblocked = () => res(null);
+      } catch (e) { res(null); }
+    });
+    return this.p;
+  },
+  async op(store, mode, fn) {
+    const db = await this.open(); if (!db) return { ok: false };
+    return new Promise(res => {
+      try { const tx = db.transaction(store, mode); let val; const rq = fn(tx.objectStore(store)); if (rq) rq.onsuccess = () => { val = rq.result; }; tx.oncomplete = () => res({ ok: true, val }); tx.onerror = tx.onabort = () => res({ ok: false }); }
+      catch (e) { res({ ok: false }); }
+    });
+  },
+  async put(store, key, val) { return (await this.op(store, 'readwrite', s => { s.put(val, key); return null; })).ok; },
+  async get(store, key) { const r = await this.op(store, 'readonly', s => s.get(key)); return r.ok ? (r.val || null) : null; },
+  async del(store, key) { return (await this.op(store, 'readwrite', s => { s.delete(key); return null; })).ok; },
+};
+const memBooks = {};                                   // parsed books for this visit (also the fallback when storage is blocked)
+async function loadBook(id) { if (memBooks[id]) return memBooks[id]; const b = await Lib.get('books', id); if (b) memBooks[id] = b; return b; }
+
+// ---- library ----
+function activateBook(id) {
+  const rd = RD(), b = rd.books[id], prev = rd.activeId && rd.books[rd.activeId];
+  if (prev && prev.status === 'active') prev.status = 'queued';
+  rd.activeId = id; b.status = 'active';
+  if (!b.startedOn) { b.startedOn = todayIso(); b.lenSince = todayIso(); }
+  if (!b.mins) b.mins = (prev && prev.mins) || rcfg().startMin;          // a new book keeps the length you have already built
+}
+async function addBook(text, meta) {
+  const parsed = R.parseBook(text);
+  if (parsed.words < 500) return 'That text is too short to be a book (under 500 words). Paste more, or pick the right file.';
+  const rd = RD(), id = 'b' + Date.now().toString(36);
+  memBooks[id] = parsed;
+  const stored = await Lib.put('books', id, parsed);
+  rd.books[id] = { id, title: meta.title || 'Untitled', author: meta.author || '', lang: meta.lang || 'en', words: parsed.words, paras: parsed.paras.length, chapters: parsed.chapters.length, pos: R.firstReadable(parsed), mins: null, status: 'queued', added: todayIso(), stored };
+  rd.order.push(id);
+  if (!rd.activeId || !rd.books[rd.activeId] || rd.books[rd.activeId].status === 'done') activateBook(id);
+  saveSettings();
+  return stored ? null : 'Added, but this browser would not store the book. It will be lost when you close the page. Try the installed phone app.';
+}
+async function removeBook(id) {
+  const rd = RD(), b = rd.books[id]; if (!b) return;
+  await Lib.del('books', id); delete memBooks[id];
+  for (let i = 0; b.audio && i < b.audio.durs.length; i++) await Lib.del('audio', id + ':' + i);
+  delete rd.books[id]; rd.order = rd.order.filter(x => x !== id);
+  if (rd.activeId === id) { rd.activeId = null; const nx = rd.order.find(x => rd.books[x].status !== 'done'); if (nx) activateBook(nx); }
+  saveSettings();
+}
+const pct = b => Math.min(100, Math.round(100 * (b.pos || 0) / Math.max(1, b.paras)));
+function nextIso() { return R.addDays(todayIso(), 1); }
+function acceptProposal(b, p) {
+  const rd = RD(); b.mins = p.to; b.lenSince = rd.log[todayIso()] && rd.log[todayIso()].book === b.id ? nextIso() : todayIso(); b.snooze = null; saveSettings();
+}
+
+// ---- stop everything that plays or counts ----
+function readStop() {
+  const ses = S.rdSession;
+  if (S.rdTick) { clearInterval(S.rdTick); S.rdTick = null; }
+  if (ses) { ses.tok = (ses.tok || 0) + 1; ses.playing = false; try { Voice.stopSpeech(); } catch (e) {} if (ses.audioEl) { try { ses.audioEl.pause(); } catch (e) {} if (ses.audioUrl) URL.revokeObjectURL(ses.audioUrl); } }
+  S.rdSession = null;
+}
+
+function readingSummary() {
+  const rd = RD(), b = rd.activeId && rd.books[rd.activeId];
+  if (!b) return 'Add a book to begin';
+  const e = rd.log[todayIso()];
+  return shortT(b.title) + ' · ' + (e && e.book === b.id && (e.status === 'done' || e.status === 'min') ? 'done today' : (b.mins || rcfg().startMin) + ' min today');
+}
+
+// ---- the hub ----
+function renderReading() {
+  const p = S.params || {};
+  if (p.sub === 'session') return renderReadSession(p.id);
+  readStop();
+  const app = page('reading');
+  if (p.sub === 'add') return renderAddBook(app);
+  if (p.sub === 'book') return renderBookSettings(app, p.id);
+  const rd = RD(), iso = todayIso(), cfg = rcfg();
+  app.append(h('h1', { class: 'menuttl', text: 'Reading' }));
+  const active = rd.activeId && rd.books[rd.activeId];
+  if (!active) {
+    app.append(h('div', { class: 'card' }, h('h3', { text: 'Your reading, one short session a day' }),
+      h('p', { text: 'Add a book once. Each day the app gives you the next ' + cfg.startMin + ' minutes of it, ending at a natural stopping point. You can read it yourself, have it read to you, or play your audiobook for the same part.' }),
+      h('p', { class: 'note', text: 'Books stay on this device only. They are never saved in a backup or published.' }),
+      h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'btn primary', text: 'Add a book', onclick: () => nav('reading', { sub: 'add' }) }))));
+    return;
+  }
+  const host = h('div'); app.append(host);
+  loadBook(active.id).then(parsed => {
+    if (S.view !== 'reading' || (S.params || {}).sub) return;
+    host.textContent = '';
+    if (!parsed) { host.append(h('div', { class: 'card' }, h('h3', { text: active.title }), h('p', { text: 'The text of this book is not on this device (it was added somewhere else, or the browser cleared it). Add it again; your bookmark and history are kept.' }), h('div', { class: 'row' }, h('button', { class: 'btn primary', text: 'Add the text again', onclick: () => nav('reading', { sub: 'add', again: active.id }) })))); return; }
+    const ses = R.sessionFor(active, parsed, rd.log, iso, cfg), prop = R.proposal(active, rd.log, iso, cfg);
+    const doneToday = rd.log[iso] && rd.log[iso].book === active.id && (rd.log[iso].status === 'done' || rd.log[iso].status === 'min');
+    const restToday = R.isRest(iso, cfg.restDays);
+    const card = h('div', { class: 'card' }, h('div', { class: 'pill', text: doneToday ? 'Done today' : restToday ? 'Rest day' : ses.rescue ? 'Smallest version today' : 'Today' }),
+      h('h2', { style: 'font-size:24px;margin:4px 0', text: active.title }), active.author ? h('div', { class: 'note', style: 'margin:0 0 6px', text: active.author }) : null);
+    if (ses.end && ses.words === 0) card.append(h('p', { text: 'You finished this book.' }));
+    else {
+      card.append(h('p', { text: ses.mins + ' min · about ' + ses.words.toLocaleString('en-US') + ' words' + (ses.chapter ? ' · ' + shortT(ses.chapter) : '') }));
+      if (ses.rescue) card.append(h('p', { class: 'note', text: ses.why }));
+      if (restToday && !doneToday) card.append(h('p', { class: 'note', text: 'Rest day: nothing is owed. You can still read if you want.' }));
+      const row = h('div', { class: 'row', style: 'margin-top:10px' });
+      row.append(h('button', { class: 'btn primary', text: doneToday ? 'Read more' : 'Start reading', onclick: () => nav('reading', { sub: 'session', id: active.id, mode: 'read' }) }),
+        h('button', { class: 'btn', text: 'Listen (voice)', onclick: () => nav('reading', { sub: 'session', id: active.id, mode: 'voice' }) }));
+      if (active.audio) row.append(h('button', { class: 'btn', text: 'Listen (audiobook)', onclick: () => nav('reading', { sub: 'session', id: active.id, mode: 'audio' }) }));
+      card.append(row);
+    }
+    host.append(card);
+    if (prop && !(active.snooze && active.snooze >= iso)) {
+      host.append(h('div', { class: 'prop' + (prop.dir === 'down' ? ' down' : '') },
+        h('p', { text: prop.dir === 'up' ? 'You showed up ' + prop.goodDays + ' of the last 7 days. Ready for ' + prop.to + ' minutes (now ' + prop.from + ')?' : 'A hard stretch. Want a shorter session, ' + prop.to + ' minutes, for a while?' }),
+        h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'btn small primary', text: prop.dir === 'up' ? 'Yes, grow' : 'Yes, shorter', onclick: () => { acceptProposal(active, prop); render(); } }), h('button', { class: 'btn small', text: 'Not now', onclick: () => { active.snooze = nextIso(); saveSettings(); render(); } }))));
+    }
+    const fin = R.finishDate(active, parsed, iso, cfg, true);
+    host.append(h('p', { class: 'note', text: pct(active) + '% read · ' + (fin ? 'at this pace you finish on ' + dayLabel(fin.iso) + ' (' + fin.sessions + ' sessions).' : 'finish date unknown.') + ' Speed: ' + rdWpm() + ' words/min' + (R.measureWpm(rd.samples) ? ' (measured).' : ' (assumed until you read two sessions yourself).') }));
+    host.append(section('rd_plan', 'Next days', 'What each day would hold', () => {
+      const f = R.forecast(active, parsed, iso, 14, cfg, true);
+      return f.map(x => x.rest ? h('div', { class: 'hrow' }, h('span', { text: dayLabel(x.iso) }), h('span', { class: 'mute', text: 'rest' })) :
+        h('div', { class: 'hrow' }, h('div', null, h('div', { text: dayLabel(x.iso) + ' · ' + x.mins + ' min' }), h('div', { class: 'note', style: 'margin:0', text: shortT(parsed.paras[x.from].h ? parsed.paras[x.from].t : (R.chapterTitleAt(parsed, x.from) || 'continue')) + (x.endsChapter ? ' · to the end of the chapter' : '') })), h('span', { class: 'mute', text: x.words.toLocaleString('en-US') + ' w' })));
+    }, false));
+  });
+  app.append(section('rd_lib', 'Library', rd.order.length + ' book' + (rd.order.length === 1 ? '' : 's') + ', read one after another', () => {
+    const rows = rd.order.map(id => rd.books[id]).filter(Boolean).map(b => h('div', { class: 'hrow' },
+      h('div', null, h('div', { text: b.title }), h('div', { class: 'note', style: 'margin:0', text: (b.status === 'done' ? 'finished' : b.status === 'active' ? 'reading now · ' + pct(b) + '%' : 'queued') + ' · ' + (b.words || 0).toLocaleString('en-US') + ' words' + (b.audio ? ' · audiobook' : '') })),
+      h('div', { class: 'row', style: 'gap:6px' }, b.status !== 'active' && b.status !== 'done' ? h('button', { class: 'btn small', text: 'Read next', onclick: () => { activateBook(b.id); saveSettings(); render(); } }) : null, h('button', { class: 'btn small', text: 'Edit', onclick: () => nav('reading', { sub: 'book', id: b.id }) }))));
+    return [].concat(rows, [h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'btn small primary', text: 'Add a book', onclick: () => nav('reading', { sub: 'add' }) }))]);
+  }, false));
+}
+
+// ---- add a book (paste text or pick a text file) ----
+function stripHtml(s) { return s.replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ').replace(/<\/(p|div|h[1-6]|li|br)>/gi, '\n\n').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>'); }
+function renderAddBook(app) {
+  const again = (S.params || {}).again, rd = RD(), old = again && rd.books[again];
+  app.append(h('h1', { class: 'menuttl', text: old ? 'Add the text again' : 'Add a book' }));
+  const title = h('input', { type: 'text', placeholder: 'Title' }), author = h('input', { type: 'text', placeholder: 'Author (optional)' });
+  const lang = h('select'); Object.keys(LANGS).forEach(k => lang.append(h('option', { value: k, text: LANGS[k] })));
+  const box = h('textarea', { placeholder: 'Paste the text of the book here', style: 'min-height:140px' }), msg = h('p', { class: 'note' });
+  if (old) { title.value = old.title; author.value = old.author || ''; lang.value = old.lang || 'en'; }
+  const file = h('input', { type: 'file', accept: '.txt,.md,.html,.htm,text/plain,text/html' });
+  file.addEventListener('change', async () => {
+    const f = file.files && file.files[0]; if (!f) return;
+    if (/\.pdf$/i.test(f.name)) { msg.textContent = 'PDF files need the PDF reader piece, which is not installed yet. For now, save the book as a .txt file (or paste its text) and add that.'; return; }
+    let txt = await f.text(); if (/\.html?$/i.test(f.name)) txt = stripHtml(txt);
+    box.value = txt; if (!title.value) title.value = f.name.replace(/\.[^.]+$/, ''); msg.textContent = 'Loaded ' + f.name + ' (' + R.countWords(txt).toLocaleString('en-US') + ' words). Check the title, then tap Add.';
+  });
+  const addBtn = h('button', { class: 'btn primary', text: old ? 'Add it again' : 'Add to my library', onclick: async () => {
+    if (!box.value.trim()) { msg.textContent = 'Paste the text or pick a file first.'; return; }
+    addBtn.disabled = true; msg.textContent = 'Preparing the book…';
+    await new Promise(r => setTimeout(r, 30));
+    if (old) {                                                  // restore the text for a book already in the library: keep bookmark and history
+      const parsed = R.parseBook(box.value);
+      if (parsed.words < 500) { msg.textContent = 'That text is too short.'; addBtn.disabled = false; return; }
+      memBooks[old.id] = parsed; const ok = await Lib.put('books', old.id, parsed);
+      old.words = parsed.words; old.paras = parsed.paras.length; old.chapters = parsed.chapters.length; old.stored = ok; old.pos = Math.min(old.pos || 0, parsed.paras.length); saveSettings(); back(); return;
+    }
+    const err = await addBook(box.value, { title: title.value.trim(), author: author.value.trim(), lang: lang.value });
+    addBtn.disabled = false;
+    if (err && !RD().order.length) { msg.textContent = err; return; }
+    if (err) toast(err);
+    goTop('reading');
+  } });
+  app.append(h('div', { class: 'card' }, h('label', { text: 'Title' }), title, h('label', { text: 'Author' }), author, h('label', { text: 'Language of the book' }), lang,
+    h('label', { text: 'Pick a text file (.txt, .html)' }), file, h('label', { text: 'Or paste the text' }), box, h('div', { class: 'row', style: 'margin-top:10px' }, addBtn), msg,
+    h('p', { class: 'note', text: 'The book stays on this device only. It is not part of a backup and is never published. If the browser ever clears it, add the text again: your bookmark is kept.' })));
+}
+
+// ---- book settings ----
+function renderBookSettings(app, id) {
+  const rd = RD(), b = rd.books[id]; if (!b) { app.append(h('p', { text: 'That book is gone.' })); return; }
+  app.append(h('h1', { class: 'menuttl', text: b.title }));
+  const cfgNow = rd.cfg;
+  const rule = h('select'); [['m1', '+1 minute for each good week (about 7%)'], ['p10', '+10% for each good week']].forEach(o => rule.append(h('option', { value: o[0], text: o[1] })));
+  rule.value = cfgNow.rule.kind === 'percent' ? 'p10' : 'm1';
+  rule.addEventListener('change', () => { cfgNow.rule = rule.value === 'p10' ? { kind: 'percent', value: 10 } : { kind: 'minutes', value: 1 }; saveSettings(); toast('Saved.'); });
+  const cap = h('input', { type: 'number', min: 10, max: 120 }); cap.value = cfgNow.capMin;
+  cap.addEventListener('change', () => { const v = Number(cap.value); if (v >= 10 && v <= 120) { cfgNow.capMin = v; saveSettings(); toast('Saved.'); } });
+  const lang = h('select'); Object.keys(LANGS).forEach(k => lang.append(h('option', { value: k, text: LANGS[k] }))); lang.value = b.lang || 'en';
+  lang.addEventListener('change', () => { b.lang = lang.value; saveSettings(); });
+  const mins = h('input', { type: 'number', min: 5, max: 120 }); mins.value = b.mins || cfgNow.startMin;
+  mins.addEventListener('change', () => { const v = Number(mins.value); if (v >= 5 && v <= 120) { b.mins = v; b.lenSince = todayIso(); saveSettings(); toast('Saved.'); } });
+  app.append(section('bk_len', 'Session length', (b.mins || cfgNow.startMin) + ' min now · grows only when you accept', () => [
+    h('p', { class: 'note', text: 'Every session starts at ' + cfgNow.startMin + ' minutes. After 5 good days out of 7 the app offers the next step; you accept or not. After a missed day the next day is the smallest version (5 min): never miss twice.' }),
+    h('label', { text: 'Growth' }), rule, h('label', { text: 'Never longer than (minutes)' }), cap, h('label', { text: 'This book now (minutes)' }), mins,
+    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'btn small' + (cfgNow.restDays.includes(6) ? ' sel' : ''), text: 'Saturday is a rest day: ' + (cfgNow.restDays.includes(6) ? 'yes' : 'no'), onclick: () => { cfgNow.restDays = cfgNow.restDays.includes(6) ? [] : [6]; saveSettings(); render(); } }))], false));
+  app.append(section('bk_pos', 'Where I am', pct(b) + '% · tap to change', () => {
+    const host = h('div'); loadBook(id).then(parsed => {
+      host.textContent = '';
+      if (!parsed) { host.append(h('p', { text: 'The text is not on this device. Add it again from the library.' })); return; }
+      const s = h('select'); s.append(h('option', { value: '', text: 'Jump to a chapter…' }));
+      parsed.chapters.forEach((c, i) => s.append(h('option', { value: String(c.p), text: shortT(c.title) })));
+      s.addEventListener('change', () => { if (s.value !== '') { b.pos = Number(s.value); saveSettings(); toast('Bookmark moved.'); render(); } });
+      host.append(h('p', { text: 'Bookmark at paragraph ' + (b.pos || 0) + ' of ' + b.paras + '.' }), s, h('p', { class: 'note', text: 'Chapters found: ' + parsed.chapters.length + (parsed.chapters.length ? '' : '. None were detected; the app still cuts at paragraph ends.') }));
+    }); return host;
+  }, false));
+  app.append(section('bk_lang', 'Language of the book', LANGS[b.lang || 'en'], () => [lang, h('p', { class: 'note', text: 'Used for the voice that reads aloud.' })], false));
+  app.append(section('bk_audio', 'Audiobook', b.audio ? b.audio.names.length + ' file(s) on this device' : 'None added', () => audioSettings(b), false));
+  let armed = false; const del = h('button', { class: 'btn small danger', text: 'Remove this book from the library', onclick: async () => { if (!armed) { armed = true; del.textContent = 'Tap again to remove it (the text and audio are deleted from this device)'; return; } await removeBook(id); goTop('reading'); } });
+  app.append(h('div', { class: 'row', style: 'margin-top:14px' }, del));
+}
+function audioSettings(b) {
+  const msg = h('p', { class: 'note' }), file = h('input', { type: 'file', accept: 'audio/*,.m4b,.m4a,.mp3', multiple: true });
+  const out = [h('p', { text: b.audio ? 'Files: ' + b.audio.names.join(', ') + '.' : 'Add the audiobook you already own (one file, or one per chapter). It stays on this device and is never uploaded.' })];
+  file.addEventListener('change', async () => {
+    const files = Array.from(file.files || []).sort((x, y) => x.name.localeCompare(y.name, undefined, { numeric: true })); if (!files.length) return;
+    msg.textContent = 'Reading the files…'; const parsed = await loadBook(b.id); const durs = [], names = [];
+    for (let i = 0; i < files.length; i++) {
+      const dur = await new Promise(res => { const a = new Audio(), u = URL.createObjectURL(files[i]); a.preload = 'metadata'; a.onloadedmetadata = () => { URL.revokeObjectURL(u); res(a.duration); }; a.onerror = () => { URL.revokeObjectURL(u); res(0); }; a.src = u; });
+      if (!isFinite(dur) || dur <= 0) { msg.textContent = 'This device could not read ' + files[i].name + '.'; return; }
+      if (!(await Lib.put('audio', b.id + ':' + i, files[i]))) { msg.textContent = 'This browser would not store the audio. Try the installed phone app.'; return; }
+      durs.push(dur); names.push(files[i].name);
+    }
+    b.audio = { names, durs, anchors: parsed ? R.chapterAnchors(parsed, durs) : [] }; saveSettings();
+    msg.textContent = 'Added ' + files.length + ' file(s), ' + Math.round(durs.reduce((x, y) => x + y, 0) / 60) + ' min in all. The first time you play a session, scrub to where the text starts and tap Sync: it learns the match.';
+  });
+  out.push(file, msg);
+  if (b.audio) out.push(h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'btn small danger', text: 'Remove the audio', onclick: async () => { for (let i = 0; i < b.audio.durs.length; i++) await Lib.del('audio', b.id + ':' + i); b.audio = null; saveSettings(); render(); } })));
+  return out;
+}
+
+// ---- the session ----
+async function speakPara(text, lang) {
+  const rate = Number(S.settings.rate) || 1;
+  if (Voice.tts) { try { await Voice.tts.speak(String(text).slice(0, 1900), { rate, language: lang }); } catch (e) { if (e && e.code === 'not_granted') Voice.tts = null; else if (e && (e.code === 'viewer_stopped')) return; } if (Voice.tts) return; }
+  const synth = window.speechSynthesis; if (!synth) { toast('This device has no voice for reading aloud.'); throw new Error('novoice'); }
+  await new Promise(res => {
+    const u = new SpeechSynthesisUtterance(text); u.lang = LANG_TAG[lang] || 'en-US'; u.rate = rate;
+    const v = (synth.getVoices() || []).filter(x => (x.lang || '').toLowerCase().indexOf((lang || 'en').toLowerCase()) === 0).sort((a, b) => (/enhanced|premium|natural/i.test(b.name) ? 1 : 0) - (/enhanced|premium|natural/i.test(a.name) ? 1 : 0))[0];
+    if (v) u.voice = v; u.onend = res; u.onerror = res; synth.speak(u);
+  });
+}
+const fmtT = s => { s = Math.max(0, Math.round(s)); const hh = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60), ss = s % 60; return (hh ? hh + ':' + two(mm) : mm) + ':' + two(ss); };
+
+function renderReadSession(id) {
+  readStop();
+  const app = page('reading'), rd = RD(), b = rd.books[id], p = S.params || {}, cfg = rcfg(), iso = todayIso();
+  if (!b) { app.append(h('p', { text: 'That book is gone.' })); return; }
+  const host = h('div'); app.append(host);
+  loadBook(id).then(async parsed => {
+    if (S.view !== 'reading' || (S.params || {}).sub !== 'session') return;
+    if (!parsed) { host.append(h('p', { text: 'The text of this book is not on this device. Add it again from the library.' })); return; }
+    const s = R.sessionFor(b, parsed, rd.log, iso, cfg), ch = { from: s.from, to: s.to, words: s.words };
+    if (s.end && !s.words) { host.append(h('p', { text: 'You finished this book.' })); return; }
+    const ses = S.rdSession = { id, mode: p.mode || 'read', chunk: ch, mins: s.mins, rescue: s.rescue, wpm: s.wpm, start: Date.now(), upTo: null, tok: 0, estMin: ch.words / s.wpm, lang: b.lang || 'en' };
+    host.append(h('div', { class: 'row', style: 'justify-content:space-between;align-items:baseline' }, h('div', { class: 'note', style: 'margin:0', text: shortT(b.title) + ' · ' + (s.chapter ? shortT(s.chapter) : '') }), h('div', { class: 'note', style: 'margin:0', id: 'rdclock', text: '' })));
+    if (s.rescue) host.append(h('p', { class: 'note', text: s.why }));
+    const body = h('div', { class: 'rd' });
+    const els = [];
+    for (let i = ch.from; i < ch.to; i++) {
+      const para = parsed.paras[i];
+      const el = h('p', { class: para.h ? 'rdh' : '', text: para.t });
+      el.addEventListener('click', () => { ses.upTo = i + 1; els.forEach(e => e.classList.remove('stop')); el.classList.add('stop'); toast('Marked: you read up to here. Tap Stop here to save it.'); });
+      els.push(el); body.append(el);
+    }
+    host.append(body);
+    const hi = i => { els.forEach(e => e.classList.remove('cur')); const e = els[i - ch.from]; if (e) { e.classList.add('cur'); try { e.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (x) {} } };
+    const bar = h('div', { class: 'rdbar' }); host.append(bar);
+    const clock = $('#rdclock'), tick = () => { if (!S.rdSession || S.rdSession !== ses) return; const left = Math.max(0, ses.mins * 60000 - (Date.now() - ses.start)); if (clock) clock.textContent = ses.mode === 'read' ? (left ? mmss(left) + ' left' : 'time is up: finish the page') : ''; };
+    S.rdTick = setInterval(tick, 1000); tick();
+
+    // --- voice
+    const status = h('div', { class: 'note', style: 'margin:0 0 6px' });
+    const ttsBtn = h('button', { class: 'btn primary', text: '▶ Read to me' });
+    const stopTts = () => { ses.tok++; ses.playing = false; try { Voice.stopSpeech(); } catch (e) {} ttsBtn.textContent = '▶ Read to me'; };
+    ttsBtn.addEventListener('click', async () => {
+      if (ses.playing) { stopTts(); return; }
+      unlockAudio(); const tok = ++ses.tok; ses.playing = true; ttsBtn.textContent = '⏸ Pause';
+      let start = ses.cursor != null ? ses.cursor : ch.from;
+      try {
+        for (let i = start; i < ch.to; i++) {
+          if (ses.tok !== tok) return; ses.cursor = i; hi(i);
+          await speakPara(parsed.paras[i].t, ses.lang);
+          if (ses.tok !== tok) return; ses.upTo = i + 1;
+        }
+        ses.playing = false; ses.cursor = null; ttsBtn.textContent = '▶ Read again'; status.textContent = 'That is today\'s session. Tap Done.';
+      } catch (e) { ses.playing = false; ttsBtn.textContent = '▶ Read to me'; status.textContent = 'The voice stopped: ' + String((e && e.message) || e).slice(0, 80); }
+    });
+    const rateRow = h('div', { class: 'row', style: 'gap:6px' }, [0.9, 1, 1.15, 1.3].map(r => h('button', { class: 'btn small', text: r + '×', onclick: () => { S.settings.rate = r; saveSettingsSoon(); toast('Speed ' + r + '×. Applies to the next paragraph.'); } })));
+
+    // --- audiobook
+    let audioBox = null;
+    if (b.audio && ses.mode === 'audio') {
+      const durs = b.audio.durs, total = durs.reduce((x, y) => x + y, 0), span = R.audioSpan(parsed, ch, b.audio.anchors, total);
+      const el = new Audio(); el.preload = 'metadata'; ses.audioEl = el; let idx = -1;
+      const loadTrack = async (i, t) => {
+        const blob = await Lib.get('audio', id + ':' + i);
+        if (!blob) { status.textContent = 'The audio file is not on this device. Add it again in Edit.'; return false; }
+        if (ses.audioUrl) URL.revokeObjectURL(ses.audioUrl); ses.audioUrl = URL.createObjectURL(blob); el.src = ses.audioUrl; idx = i;
+        await new Promise(res => { el.onloadedmetadata = res; el.onerror = res; }); try { el.currentTime = t; } catch (e) {} return true;
+      };
+      const gsec = () => R.startOf(durs, idx < 0 ? 0 : idx) + (el.currentTime || 0);
+      const playBtn = h('button', { class: 'btn primary', text: '▶ Play today\'s part' });
+      const info = h('div', { class: 'note', style: 'margin:0 0 6px', text: 'Today\'s part: ' + fmtT(span.start) + ' → ' + fmtT(span.end) + ' of the audiobook (about ' + Math.round((span.end - span.start) / 60) + ' min).' });
+      playBtn.addEventListener('click', async () => {
+        if (!el.paused && idx >= 0) { el.pause(); playBtn.textContent = '▶ Continue'; return; }
+        if (idx < 0) { const loc = R.locate(durs, span.start); if (!(await loadTrack(loc.i, loc.t))) return; }
+        try { await el.play(); playBtn.textContent = '⏸ Pause'; } catch (e) { status.textContent = 'Tap Play again to start the audio.'; }
+      });
+      el.addEventListener('timeupdate', () => {
+        const g = gsec(); const pts = R.buildPoints(parsed.words, total, b.audio.anchors), w = R.wordAt(pts, g, parsed.words);
+        let k = ch.from; while (k < ch.to - 1 && parsed.cum[k + 1] <= w) k++; ses.upTo = Math.max(ses.upTo || 0, k); hi(k);
+        if (g >= span.end - 0.5) { el.pause(); playBtn.textContent = '▶ Play again'; status.textContent = 'That is today\'s part. Tap Done.'; ses.upTo = ch.to; }
+      });
+      el.addEventListener('ended', async () => { if (idx + 1 < durs.length) { await loadTrack(idx + 1, 0); try { await el.play(); } catch (e) {} } });
+      const sync = h('button', { class: 'btn small', text: 'Sync: today\'s text starts here', onclick: () => { if (idx < 0) { toast('Start the audio first, scrub to where today\'s text begins, then tap Sync.'); return; } b.audio.anchors = R.addAnchor(b.audio.anchors, parsed.cum[ch.from], gsec()); saveSettings(); toast('Synced. The next days line up better.'); } });
+      audioBox = h('div', null, info, h('div', { class: 'row', style: 'gap:6px' }, playBtn, sync), h('div', { class: 'row', style: 'gap:6px;margin-top:6px' }, [[-15, '−15 s'], [15, '+15 s'], [60, '+1 min']].map(a => h('button', { class: 'btn small', text: a[1], onclick: async () => { if (idx < 0) return; el.currentTime = Math.max(0, Math.min(el.duration || 1e9, el.currentTime + a[0])); } }))));
+    } else if (ses.mode === 'audio') host.append(h('p', { class: 'note', text: 'No audiobook is attached to this book yet. Add it in Edit.' }));
+
+    // --- finishing
+    const finish = status2 => {
+      const log = rd.log, elapsed = Math.round((Date.now() - ses.start) / 6000) / 10;
+      stopTts(); if (ses.audioEl) { try { ses.audioEl.pause(); } catch (e) {} }
+      let to = ch.to, st = status2 === 'done' ? (ses.rescue ? 'min' : 'done') : 'partial';
+      if (st === 'partial') { to = Math.max(ch.from + 1, Math.min(ch.to, ses.upTo != null ? ses.upTo : ch.from + 1)); }
+      const words = parsed.cum[to] - parsed.cum[ch.from], prev = log[iso] && log[iso].book === id ? log[iso] : null, rank = { partial: 1, min: 2, done: 3 };
+      const keep = prev && rank[prev.status] > rank[st] ? prev.status : st;
+      log[iso] = { book: id, status: keep, mins: ses.mins, words: (prev ? prev.words || 0 : 0) + words, from: prev ? prev.from : ch.from, to, mode: ses.mode, elapsed: Math.round(((prev ? prev.elapsed || 0 : 0) + elapsed) * 10) / 10 };
+      if (ses.mode === 'read' && st !== 'partial' && elapsed >= 2 && elapsed >= ses.estMin * 0.4 && elapsed <= ses.estMin * 1.6) { rd.samples.push({ words, min: elapsed }); rd.samples = rd.samples.slice(-12); }
+      b.pos = Math.max(b.pos || 0, to);
+      let msg = st === 'partial' ? 'Saved. You stopped where you marked.' : 'Done. That counts.';
+      if (b.pos >= b.paras) { b.status = 'done'; b.finished = iso; const nx = rd.order.map(x => rd.books[x]).find(x => x && x.status === 'queued'); if (nx) { activateBook(nx.id); msg = 'You finished ' + b.title + '. Next: ' + nx.title + '.'; } else msg = 'You finished ' + b.title + '. Add the next book when you are ready.'; }
+      saveSettings(); readStop(); toast(msg); goTop('reading');
+    };
+    const stopHere = () => { if (ses.upTo == null || ses.upTo <= ch.from) { toast('Tap the last paragraph you read, then Stop here.'); return; } finish('partial'); };
+    bar.append(status);
+    if (ses.mode === 'voice') bar.append(h('div', { class: 'row', style: 'gap:6px' }, ttsBtn), rateRow);
+    if (audioBox) bar.append(audioBox);
+    if (ses.mode === 'read') bar.append(h('p', { class: 'note', style: 'margin:0 0 6px', text: 'Read at your pace. Tap a paragraph to mark where you stopped.' }));
+    bar.append(h('div', { class: 'row', style: 'margin-top:8px;gap:6px' }, h('button', { class: 'btn primary', text: 'Done', onclick: () => finish('done') }), h('button', { class: 'btn', text: 'Stop here', onclick: stopHere }),
+      ses.mode !== 'voice' ? h('button', { class: 'btn small', text: 'Voice instead', onclick: () => nav('reading', { sub: 'session', id, mode: 'voice' }) }) : h('button', { class: 'btn small', text: 'Read myself', onclick: () => nav('reading', { sub: 'session', id, mode: 'read' }) })));
+  });
+}
+
 // ---------- READER: read any step of any day, without touching the clock ----------
 function renderReader() {
   const iso = S.params.iso || S.iso, plan = planFor(iso), steps = plan.steps; let idx = Math.max(0, Math.min(S.params.idx || 0, steps.length - 1));
@@ -1932,7 +2712,7 @@ function renderSettings() {
     app.append(section('set_voice', 'Voice', null, () => [h('div', { class: 'row' }, tog('voice', 'Speak aloud')),
       field('Speaking speed', sel('rate', [['0.8', 'Slower'], ['1', 'Normal'], ['1.2', 'Faster']])),
       field('Listening language (commands work in English and Spanish)', sel('listenLang', [['en-US', 'English'], ['es-DO', 'Español (RD)']])),
-      field('Name I answer to', (() => { const i = h('input', { type: 'text', placeholder: 'CEO' }); i.value = s.botName || ''; i.addEventListener('change', () => { s.botName = i.value.trim().slice(0, 20); saveSettings(); }); return i; })()),
+      field('Name I answer to', (() => { const i = h('input', { type: 'text', placeholder: 'Focus' }); i.value = s.botName || ''; i.addEventListener('change', () => { s.botName = i.value.trim().slice(0, 20); saveSettings(); }); return i; })()),
       h('p', { class: 'note', text: 'Say: done, next, previous, skip, pause, read again, or "answer" and then your answer. After a pause, say my name or "activate".' })], true));
     app.append(section('set_focus', 'Daily focus', null, () => [field('Tasks to finish per day before I say it is enough', num('focus', 1, 8)),
       h('p', { class: 'note', text: 'Part of the day stays free on purpose. You can always ask for one more.' })], true));
@@ -1975,12 +2755,12 @@ function renderSettings() {
 function renderVoice() {
   const host = $('#vhost'); if (!host) return; host.textContent = '';
   const kind = Voice.listenKind(), speakOK = !!(Voice.tts || Voice.synth || window.__LIFEOS_FEED);
-  const onTask = S.view === 'next', live = Voice.listening || Voice.wantRec || Voice.wantNative;
+  const onTask = S.view === 'next' || S.view === 'learn', live = Voice.listening || Voice.wantRec || Voice.wantNative;
   let st;
   if (onTask) st = Voice.paused ? 'Paused. Say "' + botName() + '" or "activate"' : live ? 'Listening… say done, next, previous, skip, pause, read again' : 'Voice mode: it reads each task and listens for your answer';
   else st = Voice.listening ? 'Listening… say next, more time or stay' : (kind === 'dict' ? 'Tap the mic, then say next, more time or stay' : kind === 'none' ? 'Voice input unavailable here; buttons work the same' : 'Tap the mic to listen hands-free');
   const mic = h('button', { class: 'btn mic' + (live ? ' on' : ''), text: onTask ? (live ? 'Voice mode: on' : 'Voice mode') : (Voice.listening ? 'Stop' : 'Mic'), onclick: () => {
-    if (onTask && !live) { unlockAudio(); S.settings.voice = true; saveSettings(); Voice.paused = false; S.spoken = null; Voice.toggle(); if (S.taskCtl) setTimeout(() => S.taskCtl.read(), 50); }
+    if (onTask && !live) { unlockAudio(); S.settings.voice = true; saveSettings(); Voice.paused = false; S.spoken = null; Voice.toggle(); const ctl = S.view === 'learn' ? S.learnCtl : S.taskCtl; if (ctl) setTimeout(() => ctl.read(), 50); }
     else Voice.toggle();
   }, disabled: kind === 'none' });
   const spk = h('button', { class: 'btn', text: S.settings.voice ? 'Voice on' : 'Voice off', onclick: () => { S.settings.voice = !S.settings.voice; if (!S.settings.voice) Voice.stopSpeech(); saveSettings(); renderVoice(); } });
@@ -1991,10 +2771,10 @@ function renderVoice() {
 }
 function render() {
   if (!S.ready) return;
-  const views = { next: renderNext, home: renderHome, menu: renderMenu, eveplan: renderEvePlan, routine: renderRoutine, close: renderClose, recipe: renderRecipe, flow: S.flow.st.status === 'running' ? renderFlow : renderHome, done: renderDone, settings: renderSettings, checkin: renderCheckin, review: renderReview, habits: renderHabits, pulse: renderPulse, history: renderHistory, day: renderDay, reader: renderReader };
-  if (window.__LIFEOS_FEED && S.view === 'home') S.view = 'next';          // the CEO app opens on the task, not on a morning greeting
+  const views = { next: renderNext, home: renderHome, menu: renderMenu, eveplan: renderEvePlan, routine: renderRoutine, close: renderClose, recipe: renderRecipe, flow: S.flow.st.status === 'running' ? renderFlow : renderHome, done: renderDone, settings: renderSettings, checkin: renderCheckin, review: renderReview, habits: renderHabits, pulse: renderPulse, history: renderHistory, day: renderDay, reader: renderReader, reading: renderReading, learn: renderLearn, ask: renderAsk };
+  if (window.__LIFEOS_FEED && S.view === 'home' && S.mode !== 'morning') S.view = 'next';          // Life Focus opens on Work; the Morning Flow tab brings the routine back
   (views[S.view] || renderHome)();
-  const vh = $('#vhost'); if (vh) vh.style.display = ((S.view === 'flow' && S.flow.st.status === 'running') || (S.view === 'next' && S.nextCat !== 'num' && S.nextCat !== 'done')) ? '' : 'none';   // the voice bar belongs to the running flow only
+  const vh = $('#vhost'); if (vh) vh.style.display = ((S.view === 'flow' && S.flow.st.status === 'running') || (S.view === 'next' && S.nextCat !== 'num' && S.nextCat !== 'done') || S.view === 'learn') ? '' : 'none';   // the voice bar belongs to the running flow only
   renderVoice();
   updateLive();
 }
@@ -2053,11 +2833,11 @@ async function boot() {
   const saved = await Store.load('settings');
   S.settings = Object.assign({}, E.DEFAULTS, saved || {}); normaliseSettings();
   // 9 Dec 2026, on Sam's own order: his doctor cleared him to resume lifting and exercise. Done once; the ladder (2, 5, 10, 20 min) takes over from here.
-  if (!window.__LIFEOS_FEED && !S.settings.clearedDec9) { S.settings.restricted = false; S.settings.clearedDec9 = true; saveSettings(); }
+  if (!S.settings.clearedDec9) { S.settings.restricted = false; S.settings.clearedDec9 = true; saveSettings(); }
   const today = todayIso();
   for (let i = 0; i < 40; i++) { const iso = E.addDays(today, -i); const r = await Store.load('d-' + iso); if (r) S.hist[iso] = r; }
   setupDay();
-  if (S.flow.st.status === 'running') S.view = 'flow';
+  if (S.flow.st.status === 'running') { S.view = 'flow'; if (window.__LIFEOS_FEED) S.mode = 'morning'; }
   S.ready = true; render(); renderVoice();
   setInterval(tickNow, 250);
   loadFeed();
