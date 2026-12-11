@@ -562,7 +562,7 @@ ul.ing{padding-left:20px;margin:6px 0}ul.ing li{margin:5px 0;font-size:18px}
       const ch = ctx.chain, w = ch.work || {}, half = h => rescue[h] ? 0.5 : 1;
       if (ch.commute) day.steps.push({ id: 'onway', group: 'Commute', title: 'On your way', kind: 'timer', min: 5, lines: ['Walk out, earbuds in. Your reading starts by itself in five minutes.'], speak: 'On your way. Your reading starts in five minutes.' });
       if (ch.commute) day.steps.push({ id: 'commute_read', group: 'Commute', title: 'Read: ' + ch.commute.title, kind: 'read', min: ch.commute.mins || 15, book: true, slot: 'commute',
-        lines: ['Your book reads to you by itself, from where you stopped, and moves on when it ends. Say stay to cancel.'], speak: 'Commute reading.' });
+        lines: [ch.commute.nobook ? 'No book on this device yet. Add one and your commute reading (20 min) starts by itself.' : 'Your book reads to you by itself, from where you stopped, and moves on when it ends. Say stay to cancel.'], speak: ch.commute.nobook ? 'No book yet. Add your book, or say next.' : 'Commute reading.' });
       if (w.brief && w.brief.length) day.steps.push({ id: 'w_brief', group: 'Work', title: 'Your work brief', kind: 'read', min: 2, lines: w.brief, speak: 'Work brief. Say next when you are ready.' });
       (w.items || []).forEach(it => day.steps.push({ id: 'p_' + it.key, group: it.group || 'Work', title: it.title, kind: it.timer ? 'timer' : 'read', min: it.min || 5, lines: (it.lines || []).concat(it.why ? ['Why: ' + it.why] : []), plan: { sprint: it.sprint, key: it.key, closes: it.closes || '' }, time: it.time || '', visit: !!it.visit,
         capture: { key: 'ans_' + it.key, label: 'Your answer or note (goes to your CEO)' }, speak: it.title + '. Say next when you are finished.' }));
@@ -1458,8 +1458,9 @@ function setupDay() {
 // The day after the morning (Life Focus only): the commute book, the work brief, the CEO plan items one at a time, the work habits and the close.
 function buildChain() {
   if (!window.__LIFEOS_FEED) return null;
-  let commute = null;
-  try { const rd = RD(), b = rd.activeId && rd.books[rd.activeId]; if (b && b.status !== 'done') commute = { title: shortT(b.title), mins: R.slotLength(b, rcfg(), 'commute', false) }; } catch (e) { commute = null; }
+  // The commute reading is always part of the day. With no book on this device the step says so and offers to add one (it never disappears silently).
+  let commute = { title: 'add your book', mins: R.DEFAULTS.startMin, nobook: true };
+  try { const rd = RD(), b = rd.activeId && rd.books[rd.activeId]; if (b && b.status !== 'done') commute = { title: shortT(b.title), mins: R.slotLength(b, rcfg(), 'commute', false) }; } catch (e) {}
   const items = [], used = new Set(), pl = S.status && S.status.plan;
   if (pl && pl.sprint) {
     // ONE small action per step (Atomic Habits): a CEO event that lists several things is split into its own steps, one call each;
@@ -1994,11 +1995,17 @@ function appTabs(active) {
     h('button', { class: active === 'morning' ? 'on' : '', text: 'Morning Flow', onclick: () => { Voice.stopSpeech(); S.mode = 'morning'; goTop('home'); } }),
     h('button', { class: active === 'work' ? 'on' : '', text: 'Work', onclick: () => { Voice.stopSpeech(); S.mode = 'work'; goTop('next'); } }));
 }
+// Life Focus: with no active book on this device the commute and night readings cannot appear, so say it and open the place to add it (books stay on each device)
+function noBookCard() {
+  if (!window.__LIFEOS_FEED) return null;
+  let hasBook = false; try { const rd0 = RD(), b0 = rd0.activeId && rd0.books[rd0.activeId]; hasBook = !!(b0 && b0.status !== 'done'); } catch (e) {}
+  return hasBook ? null : h('div', { class: 'card' }, h('h3', { text: 'Add your book' }), h('p', { class: 'note', text: 'Your reading (morning 5 min, commute 20 min, night 60 min) starts as soon as a book is added on this device. Books stay on the device where you add them.' }), h('button', { class: 'btn primary', text: 'Add a book', onclick: () => nav('reading') }));
+}
 function renderHome() {
   const d = S.day, st = S.flow.st, app = clearScreen(), hour = new Date().getHours();
   app.append(h('div', { class: 'topbar' }, h('div', { class: 'brand', text: window.__LIFEOS_FEED ? 'Life Focus' : 'LIFE OS' }), menuBtn()), appTabs('morning'), modeTabs());
   const hero = h('div', { class: 'hero' }); app.append(hero);
-  if (curMode() !== 'morning') { eveningHero(hero, curMode()); const nt0 = nextTaskBtn(); if (nt0) hero.append(nt0); const rc0 = !window.__LIFEOS_FEED && homeReadingCard(); if (rc0) app.append(rc0); return; }
+  if (curMode() !== 'morning') { eveningHero(hero, curMode()); const nt0 = nextTaskBtn(); if (nt0) hero.append(nt0); const rc0 = homeReadingCard() || noBookCard(); if (rc0) app.append(rc0); return; }
   if (E.isSabbath(Date.now()) || d.type === 'sabbath') {
     hero.append(h('div', { class: 'eyebrow', text: dateLine() }), h('h1', { text: 'Sabbath rest' }), h('p', { class: 'sub', text: 'Worship, family and rest come first. Friday sunset to Saturday sunset.' }));
   } else if (st.status === 'idle') {
@@ -2013,7 +2020,7 @@ function renderHome() {
     finishedHero(hero);
     if (window.__LIFEOS_FEED && S.flow.nextPending() >= 0) hero.append(h('button', { class: 'awake', style: 'margin-top:14px', text: 'Continue my day', onclick: () => { unlockAudio(); handleEvents(S.flow.continueDay(Date.now()), Date.now()); requestWake(); } }));
   }
-  const rc = homeReadingCard(); if (rc) app.append(rc);
+  const rc = homeReadingCard() || noBookCard(); if (rc) app.append(rc);
 }
 
 // ---------- MENU: everything else, collapsible: categories, then sub-categories ----------
@@ -2030,7 +2037,9 @@ function renderMenu() {
   app.append(h('h1', { class: 'menuttl', text: 'Menu' }));
   const wrap = h('div', { class: 'menu' }); app.append(wrap);
   const sg = suggestionCards();
-  if (window.__LIFEOS_FEED) wrap.append(planSection());
+  if (window.__LIFEOS_FEED) {
+    wrap.append(planSection());
+  }
   if (sg.length) wrap.append(section('m_sug', 'Suggested changes', 'You decide; nothing changes by itself', () => sg, true));
   wrap.append(section('m_today', 'Today', 'Plan, one move, tonight', () => {
     const out = [];
@@ -2552,11 +2561,13 @@ function routineSteps(kind) {
   if (kind === 'bed') return E.bedtimeSteps(S.settings, S.day);
   const ev = evOf(), steps = ((ev.after && ev.after.planSteps) || afterPlanNow().steps).slice();
   // the night reading (60 minutes by default): while you exercise or walk at the park, after the evening's one route and before the wind-down and closing the day
-  try {
-    const rd = RD(), b = rd.activeId && rd.books[rd.activeId], at = steps.findIndex(x => x.id === 'route');
-    if (b && b.status !== 'done' && at >= 0 && !steps.some(x => x.book)) steps.splice(at + 1, 0, { id: 'night_read', group: 'Night reading', title: 'Read: ' + shortT(b.title), kind: 'read', min: R.slotLength(b, rcfg(), 'night', false), book: true, slot: 'night',
-      lines: ['Earbuds in while you exercise or walk at the park. The book reads to you from where you stopped, and moves on when it ends.'] });
-  } catch (e) { /* no book yet: the evening stays as it was */ }
+  // the night reading is always part of the evening; with no book it says so and offers to add one
+  const at = steps.findIndex(x => x.id === 'route');
+  if (at >= 0 && !steps.some(x => x.book)) {
+    let b = null; try { const rd = RD(); b = rd.activeId && rd.books[rd.activeId]; if (b && b.status === 'done') b = null; } catch (e) { b = null; }
+    steps.splice(at + 1, 0, { id: 'night_read', group: 'Night reading', title: b ? 'Read: ' + shortT(b.title) : 'Read: add your book', kind: 'read', min: b ? R.slotLength(b, rcfg(), 'night', false) : R.DEFAULTS.nightMin, book: true, slot: 'night',
+      lines: b ? ['Earbuds in while you exercise or walk at the park. The book reads to you from where you stopped, and moves on when it ends.'] : ['No book on this device yet. Add one and your night reading (60 min) will be here, for the walk or the exercise.'] });
+  }
   return steps;
 }
 // the night reading finished by itself: mark it and go to the next step of the evening
@@ -2576,7 +2587,7 @@ function renderRoutine() {
   body.append(h('div', { class: 'group', text: step.group + (step.start != null ? ' · ' + E.clock(step.start) : '') }), h('h1', { class: 'title', text: step.title }), h('div', { class: 'lines' }, (step.lines || []).map(l => h('p', { text: l }))));
   if (step.min) body.append(h('p', { class: 'note', text: 'About ' + step.min + ' min' }));
   if (step.capture) body.append(captureEditor(step, S.iso));
-  if (step.book) body.append(h('button', { class: 'btn primary', style: 'margin-top:12px', text: 'Start reading', onclick: () => { unlockAudio(); startBookStep(step, 'routine'); } }));
+  if (step.book) body.append(h('button', { class: 'btn primary', style: 'margin-top:12px', text: RD().activeId ? 'Start reading' : 'Add the book', onclick: () => { unlockAudio(); if (!startBookStep(step, 'routine')) nav('reading', { sub: 'add' }); } }));
   if (step.close) body.append(h('button', { class: 'btn primary', style: 'margin-top:12px', text: 'Open Close the day', onclick: () => nav('close') }));
   const nav3 = h('div', { class: 'fnav' }, h('button', { class: 'fside', text: '‹ Previous', disabled: idx === 0, onclick: () => go(idx - 1) }),
     h('button', { class: 'fmain', text: idx >= steps.length - 1 ? 'Finish' : 'Done', onclick: () => mark('done') }),
